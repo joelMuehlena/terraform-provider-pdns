@@ -16,8 +16,6 @@ Manages a single DNS record (rrset) within a PowerDNS zone.
 resource "pdns_zone" "example_com" {
   name = "example.com."
 
-  dnssec = false
-
   nameservers = [
     {
       hostname  = "ns1",

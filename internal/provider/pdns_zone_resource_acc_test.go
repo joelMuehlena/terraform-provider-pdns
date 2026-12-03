@@ -140,12 +140,25 @@ func TestAccZoneResource(t *testing.T) {
 				),
 			},
 			{
-				// And back.
+				// Back to Native; without dnssec the zone stays signed.
 				Config: accZoneConfig(env, name, nameservers2),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_zone.z", plancheck.ResourceActionUpdate)},
 				},
-				Check: env.checkZoneSettings(name, "Native", false),
+				Check: env.checkZoneSettings(name, "Native", true),
+			},
+			{
+				// dnssec = false unsigns it.
+				Config: accZoneConfig(env, name, `
+  dnssec = false
+`+nameservers2),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_zone.z", plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					env.checkZoneSettings(name, "Native", false),
+					env.checkCryptoKeys(name),
+				),
 			},
 		},
 	})

@@ -10,11 +10,9 @@ resource "pdns_zone" "example_com" {
     rname = "hostmaster"
   }
 
-  # The zone reads dnssec = true once a key is active. Without this, the next
-  # apply would set dnssec = false, which deletes all keys of the zone.
-  lifecycle {
-    ignore_changes = [dnssec]
-  }
+  # Leave dnssec unset: the keys below sign the zone, and dnssec = false would
+  # delete them all. NSEC3 (nsec3param = "1 0 0 -") can be added in a later
+  # apply, once a key is active.
 }
 
 # A KSK and a ZSK, as PowerDNS reports a split key set when both are active.

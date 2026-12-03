@@ -147,15 +147,39 @@ func TestZoneResource(t *testing.T) {
   }`),
 				Check: func(*terraform.State) error {
 					zone, _ := fake.zone("example.test.")
-					if zone.kind != "Master" || !zone.dnssec {
-						return fmt.Errorf("zone kind=%s dnssec=%v", zone.kind, zone.dnssec)
+					if zone.kind != "Master" || !zone.secured() {
+						return fmt.Errorf("zone kind=%s dnssec=%v", zone.kind, zone.secured())
 					}
 					return nil
 				},
 			},
 			{
-				// And back: dnssec = false must be sent explicitly.
+				// Back to Native without dnssec: the kind changes, the keys stay
+				// (an unset dnssec is not managed).
 				Config: zoneConfig(fake, `
+  nameservers = [
+    { hostname = "ns1", addresses = ["10.0.0.9"] },
+    { hostname = "ns3", addresses = ["10.0.0.3"] },
+  ]
+  soa = {
+    rname   = "admin"
+    refresh = 3600
+  }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "true"),
+					func(*terraform.State) error {
+						zone, _ := fake.zone("example.test.")
+						if zone.kind != "Native" || !zone.secured() || len(zone.cryptoKeys) != 1 {
+							return fmt.Errorf("zone kind=%s dnssec=%v keys=%d", zone.kind, zone.secured(), len(zone.cryptoKeys))
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// dnssec = false must be set explicitly to unsign the zone.
+				Config: zoneConfig(fake, `
+  dnssec = false
   nameservers = [
     { hostname = "ns1", addresses = ["10.0.0.9"] },
     { hostname = "ns3", addresses = ["10.0.0.3"] },
@@ -166,8 +190,8 @@ func TestZoneResource(t *testing.T) {
   }`),
 				Check: func(*terraform.State) error {
 					zone, _ := fake.zone("example.test.")
-					if zone.kind != "Native" || zone.dnssec {
-						return fmt.Errorf("zone kind=%s dnssec=%v", zone.kind, zone.dnssec)
+					if zone.kind != "Native" || zone.secured() || len(zone.cryptoKeys) != 0 {
+						return fmt.Errorf("zone kind=%s dnssec=%v keys=%d", zone.kind, zone.secured(), len(zone.cryptoKeys))
 					}
 					return nil
 				},
@@ -1015,8 +1039,8 @@ func TestZoneResourceCreateWithDNSSEC(t *testing.T) {
 					Check: resource.ComposeAggregateTestCheckFunc(
 						resource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "true"),
 						func(*terraform.State) error {
-							if zone, _ := fake.zone("example.test."); zone.kind != "Native" || !zone.dnssec {
-								return fmt.Errorf("zone kind=%s dnssec=%v, want Native and signed", zone.kind, zone.dnssec)
+							if zone, _ := fake.zone("example.test."); zone.kind != "Native" || !zone.secured() {
+								return fmt.Errorf("zone kind=%s dnssec=%v, want Native and signed", zone.kind, zone.secured())
 							}
 							return nil
 						},
