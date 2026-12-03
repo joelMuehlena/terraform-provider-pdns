@@ -423,6 +423,13 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 
 	zone := plan.Zone.ValueString()
 
+	// Serialize with the other keys and the records of the zone, like
+	// setFlags and Delete: their check for the last active key then sees
+	// this key, and the rectify does not run alongside another write to the
+	// zone (gpgsql fails concurrent writes of a zone with deadlocks).
+	unlock := r.providerData.lockZone(zone)
+	defer unlock()
+
 	// The algorithm is always sent: PowerDNS has no default for a ZSK.
 	created, err := r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
 		KeyType:   plan.KeyType.ValueString(),
