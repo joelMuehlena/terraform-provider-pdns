@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -605,6 +607,49 @@ func TestZoneResourceAPIRectifyUnset(t *testing.T) {
 					checkLastPut(fake, zone, `{"api_rectify":false}`),
 					checkMetadata(fake, zone, "API-RECTIFY", "0"),
 				),
+			},
+		},
+	})
+}
+
+// TestZoneResourceCreateSettingsNotRead checks that a zone whose settings
+// cannot be read after it was created stays in state: api_rectify is read
+// by the next refresh, and the next apply does not fail with "Zone already
+// exists".
+func TestZoneResourceCreateSettingsNotRead(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	const zone = "example.test."
+	var failed atomic.Bool
+	fake.reject = func(r *http.Request) bool {
+		return r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/metadata") && failed.CompareAndSwap(false, true)
+	}
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: zoneConfig(fake, zoneDNSSECBody(`dnssec = true`)),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						if !failed.Load() {
+							return errors.New("reading the metadata did not fail")
+						}
+						return nil
+					},
+					tfresource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "true"),
+					checkZoneKeys(fake, zone, 1, true),
+				),
+			},
+			{
+				Config: zoneConfig(fake, zoneDNSSECBody(`dnssec = true`)),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: tfresource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
 			},
 		},
 	})
