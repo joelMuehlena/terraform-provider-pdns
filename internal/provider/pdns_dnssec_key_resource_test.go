@@ -926,8 +926,11 @@ func TestDNSSECKeyGenerateUnconfirmedCreate(t *testing.T) {
 		// before creates keys before the resource does, foreign while its
 		// POST is on the way.
 		before, foreign []pdns_client.CryptoKeyCreate
-		wantWarn        string
-		wantKeys        []string
+		// bits, if set, generates an RSA key of that size instead of
+		// ECDSA.
+		bits     int64
+		wantWarn string
+		wantKeys []string
 	}{
 		"success":         {wantKeys: []string{"257/13/256 active=true published=true"}},
 		"response lost":   {lose: true, wantWarn: "Incomplete key generation removed"},
@@ -947,6 +950,13 @@ func TestDNSSECKeyGenerateUnconfirmedCreate(t *testing.T) {
 			},
 			wantWarn: "Incomplete key generation removed",
 			wantKeys: []string{"256/13/256 active=false published=false", "257/15/256 active=false published=false", "257/13/256 active=false published=true"},
+		},
+		"RSA keys of other sizes left alone": {
+			lose:     true,
+			bits:     2048,
+			foreign:  []pdns_client.CryptoKeyCreate{{KeyType: "csk", Algorithm: "rsasha256", Bits: 1024}},
+			wantWarn: "Incomplete key generation removed",
+			wantKeys: []string{"257/8/1024 active=false published=false"},
 		},
 		"rejected": {reject: true},
 	}
@@ -982,6 +992,9 @@ func TestDNSSECKeyGenerateUnconfirmedCreate(t *testing.T) {
 			providerData.pdnsClient = pdns_client.NewPDNSClient(&http.Client{Transport: transport}, fake.srv.URL, "localhost", fakeAPIKey)
 
 			plan := generatePlan("csk", "ecdsa256", true, true)
+			if tt.bits != 0 {
+				plan.Algorithm, plan.Bits = types.StringValue("rsasha256"), types.Int64Value(tt.bits)
+			}
 			schema := dnssecKeySchema(t, r)
 			resp := resource.CreateResponse{State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(ctx), nil)}}
 			r.Create(ctx, resource.CreateRequest{Plan: planOf(t, r, plan), Config: configOf(t, r, plan)}, &resp)
