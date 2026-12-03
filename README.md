@@ -125,6 +125,13 @@ every zone that is signed, or is to be signed, with `pdns_dnssec_key`,
 `pdnsutil` or the API: an explicit `dnssec = false` still deletes all keys of
 the zone on the next apply once a key is active (the plan shows a warning).
 
+For a parent that scans for CDS/CDNSKEY records (RFC 7344, RFC 8078), set
+`publish_cds` (DS digest types, e.g. `["2"]`) and `publish_cdnskey = "1"` on
+the zone: PowerDNS then publishes them for every published KSK and CSK, so the
+parent can update the DS records itself, e.g. during a KSK rollover. `["0"]`
+and `"0"` ask the parent to delete the DS records. Removing the attributes
+removes the metadata; unset, they are left alone.
+
 ## Securing dynamic updates
 
 PowerDNS requires a TSIG signature for RFC2136 updates only while the zone's

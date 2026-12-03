@@ -64,6 +64,10 @@ type ZoneResourceModel struct {
 	Nsec3Param  types.String `tfsdk:"nsec3param"`
 	Nsec3Narrow types.Bool   `tfsdk:"nsec3narrow"`
 	APIRectify  types.Bool   `tfsdk:"api_rectify"`
+	// PublishCDS and PublishCDNSKEY are the PUBLISH-CDS and PUBLISH-CDNSKEY
+	// metadata, null while not managed (see readCDSSettings).
+	PublishCDS     types.Set    `tfsdk:"publish_cds"`
+	PublishCDNSKEY types.String `tfsdk:"publish_cdnskey"`
 	// TTL is the TTL of the SOA, NS and glue rrsets.
 	TTL types.Int64 `tfsdk:"ttl"`
 	// LockDNSUpdate keeps the dnsupdate lock placeholder in the zone.
@@ -208,7 +212,10 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` " +
 			"defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` " +
 			"explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with " +
-			"`pdns_dnssec_key` or outside Terraform.",
+			"`pdns_dnssec_key` or outside Terraform.\n\n" +
+			"**CDS/CDNSKEY:** `publish_cds` and `publish_cdnskey` publish the records a parent that scans for them uses to " +
+			"update the zone's DS records (e.g. in a KSK rollover). They are only changed and reported while set; removing " +
+			"them from the configuration removes the metadata.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The Name of the zone to be created. Must end with a dot",
@@ -291,6 +298,44 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Computed: true,
 				PlanModifiers: []planmodifier.Bool{
 					keepStateForUnknown{},
+				},
+			},
+			"publish_cds": schema.SetAttribute{
+				MarkdownDescription: "Publish CDS records (RFC 7344) at the zone apex, the zone's `PUBLISH-CDS` metadata: the DS " +
+					"digest types to publish them with, `\"2\"` (SHA-256, recommended), `\"4\"` (SHA-384) or `\"1\"` (SHA-1, " +
+					"deprecated, the provider warns). A parent that scans for CDS records (RFC 7344, RFC 8078) then updates the " +
+					"zone's DS records from them, for example during a KSK rollover. PowerDNS publishes a CDS record per digest " +
+					"type for each **published** KSK and CSK of the zone (also inactive ones, see `pdns_dnssec_key`); their " +
+					"`cds` attribute lists them (PowerDNS 5.x lists only the SHA-256 and SHA-384 ones), after the next refresh.\n\n" +
+					"`[\"0\"]` publishes the CDS record `0 0 0 00` instead, which asks the parent to delete the DS records " +
+					"(RFC 8078), before unsigning the zone. It cannot be combined with digest types. `[]` publishes no CDS " +
+					"records, also if the server sets `default-publish-cds`.\n\n" +
+					"When not set, the provider does not change the metadata and does not report it. Removing it from the " +
+					"configuration removes the metadata, the server's `default-publish-cds` (none by default) then applies. " +
+					"After an import it is null: the first apply that sets it writes the metadata again.\n\n" +
+					"PowerDNS also accepts the metadata for a zone that is not signed. CDS records of a zone that is not signed " +
+					"are not signed either, and parents ignore them. DNS answers of the server can be cached for up to its " +
+					"`cache-ttl` (20 seconds by default) after a change.",
+				Optional:    true,
+				ElementType: types.StringType,
+				Validators: []validator.Set{
+					setvalidator.ValueStringsAre(stringvalidator.OneOf(cdsDigestTypes...)),
+					cdsDeleteAloneValidator{},
+				},
+			},
+			"publish_cdnskey": schema.StringAttribute{
+				MarkdownDescription: "Publish CDNSKEY records (RFC 7344) at the zone apex, the zone's `PUBLISH-CDNSKEY` metadata. " +
+					"`\"1\"`: a CDNSKEY record for each **published** KSK and CSK of the zone (also inactive ones). " +
+					"`\"0\"`: the CDNSKEY record `0 3 0 AA==`, which asks the parent to delete the DS records (RFC 8078). " +
+					"`\"\"`: no CDNSKEY records, also if the server sets `default-publish-cdnskey`. A string like the " +
+					"metadata rather than a bool, as both a value that publishes the keys and one that deletes the DS records " +
+					"are needed. Publish the same as `publish_cds` (both `\"0\"` or neither): the provider warns otherwise.\n\n" +
+					"When not set, the provider does not change the metadata and does not report it. Removing it from the " +
+					"configuration removes the metadata, the server's `default-publish-cdnskey` (none by default) then " +
+					"applies. The notes of `publish_cds` on imports, unsigned zones and caching apply as well.",
+				Optional: true,
+				Validators: []validator.String{
+					stringvalidator.OneOf("1", "0", ""),
 				},
 			},
 			"nameservers": schema.ListNestedAttribute{
@@ -448,6 +493,7 @@ func (r *ZoneResource) ValidateConfig(ctx context.Context, req resource.Validate
 	resp.Diagnostics.Append(validateNameserverAddresses(data)...)
 	resp.Diagnostics.Append(validateUniqueNameservers(data)...)
 	resp.Diagnostics.Append(validateDNSSECSettings(data)...)
+	resp.Diagnostics.Append(validateCDSSettings(data)...)
 }
 
 // validateDNSSECSettings rejects NSEC3 settings PowerDNS refuses or ignores:
@@ -782,7 +828,9 @@ func (r *ZoneResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
-	created, err := r.createZone(ctx, newZone, data.LockDNSUpdate.ValueBool())
+	created, err := r.createZone(ctx, newZone, data.LockDNSUpdate.ValueBool(), cdsMetadataChanges(data, ZoneResourceModel{
+		PublishCDS: types.SetNull(types.StringType), PublishCDNSKEY: types.StringNull(),
+	}))
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
@@ -800,7 +848,8 @@ func isSecondaryKind(kind string) bool {
 }
 
 // createZone creates the zone and then applies what the create request cannot
-// carry (the dnsupdate lock, and the kind and masters of a locked create). If
+// carry (the dnsupdate lock, the kind and masters of a locked create, and the
+// metadata, i.e. publish_cds and publish_cdnskey). If
 // a step after the create request fails, the zone is deleted again: it is not
 // in the state, so it would make the next apply fail with "Zone already
 // exists". This holds for every create path. It returns the new zone as the
@@ -808,7 +857,7 @@ func isSecondaryKind(kind string) bool {
 //
 // Zones of a secondary kind, and all zones without lock, are created with
 // their kind directly. Other zones with lock are created by createLocked.
-func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone, lock bool) (pdns_client.PDNSZone, error) {
+func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone, lock bool, metadata []pdns_client.Metadata) (pdns_client.PDNSZone, error) {
 	viaSlave := lock && !isSecondaryKind(zone.Kind)
 	request := zone
 	if viaSlave {
@@ -825,6 +874,11 @@ func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone
 		err = r.createLocked(ctx, zone)
 	case lock:
 		err = r.providerData.setDNSUpdateLock(ctx, zone.Name, true)
+	}
+	if err == nil {
+		// Like the DNSSEC settings, CDS publishing works the same for the
+		// temporary Slave of a locked create, so the order does not matter.
+		err = r.providerData.writeCDSMetadata(ctx, zone.Name, metadata)
 	}
 	var created pdns_client.PDNSZone
 	if err == nil {
@@ -1030,6 +1084,9 @@ func (r *ZoneResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 	data.APIRectify = apiRectify
+	if handleClientError(&resp.Diagnostics, r.providerData.readCDSSettings(ctx, &data)) {
+		return
+	}
 	data.Kind = types.StringValue(zone.Kind)
 	data.Name = zoneNameValue(zone.Name, data.Name)
 	data.Serial = types.StringValue(fmt.Sprintf("%d", zone.Serial))
@@ -1153,7 +1210,8 @@ func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, r
 }
 
 // updateSettings applies changes of the zone settings: masters, kind, the
-// DNSSEC settings (see zoneSettingsChanges) and the dnsupdate lock. A lock
+// DNSSEC settings (see zoneSettingsChanges), CDS publishing (see
+// cdsMetadataChanges) and the dnsupdate lock. A lock
 // that is added is set before, and a lock that is removed after the other
 // changes, so a zone that switches from a secondary kind to one applying
 // updates never does so unlocked.
@@ -1192,6 +1250,10 @@ func (r *ZoneResource) updateSettings(ctx context.Context, plan, state, config Z
 		if err != nil {
 			return nsec3Error(err, settings)
 		}
+	}
+
+	if err := r.providerData.writeCDSMetadata(ctx, name, cdsMetadataChanges(plan, state)); err != nil {
+		return err
 	}
 
 	if lockChanged && !lock {

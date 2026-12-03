@@ -138,7 +138,7 @@ output "example_com_ds" {
 
 ### Read-Only
 
-- `cds` (List of String) The entries of `ds` whose digest type the zone publishes as CDS records (`PUBLISH-CDS` zone metadata), otherwise empty.
+- `cds` (List of String) The entries of `ds` whose digest type the zone publishes as CDS records (`publish_cds` of `pdns_zone`, the `PUBLISH-CDS` zone metadata), otherwise empty. It follows a change of `publish_cds` with the next refresh.
 - `dnskey` (String) Content of the DNSKEY record of the key: flags, protocol, algorithm and public key, e.g. `257 3 13 <base64>`.
 - `ds` (List of String) DS records of the key for the parent zone, as `<key tag> <algorithm> <digest type> <digest>` (PowerDNS 5.x: digest types 2 and 4; 4.9 also 1 and 3). Pick one by its digest type, not by its position. PowerDNS only returns them while `server_key_type` is `ksk` or `csk`, otherwise the list is empty.
 - `flags` (Number) DNSKEY flags of the key: 257 for `ksk` and `csk`, 256 for `zsk`.

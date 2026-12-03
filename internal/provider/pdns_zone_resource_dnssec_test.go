@@ -595,18 +595,20 @@ func TestZoneResourceNSEC3Warning(t *testing.T) {
 // other attributes null.
 func dnssecZoneModel(dnssec types.Bool, nsec3param types.String) ZoneResourceModel {
 	return ZoneResourceModel{
-		Nameservers:   types.ListNull(types.ObjectType{AttrTypes: nameserverAttrTypes}),
-		Masters:       types.ListNull(types.StringType),
-		Name:          types.StringValue("example.test."),
-		Serial:        types.StringNull(),
-		Kind:          types.StringValue("Native"),
-		SOA:           types.ObjectNull(SOAModel{}.AttributeTypes()),
-		DNSSec:        dnssec,
-		Nsec3Param:    nsec3param,
-		Nsec3Narrow:   types.BoolNull(),
-		APIRectify:    types.BoolNull(),
-		TTL:           types.Int64Null(),
-		LockDNSUpdate: types.BoolNull(),
+		Nameservers:    types.ListNull(types.ObjectType{AttrTypes: nameserverAttrTypes}),
+		Masters:        types.ListNull(types.StringType),
+		Name:           types.StringValue("example.test."),
+		Serial:         types.StringNull(),
+		Kind:           types.StringValue("Native"),
+		SOA:            types.ObjectNull(SOAModel{}.AttributeTypes()),
+		DNSSec:         dnssec,
+		Nsec3Param:     nsec3param,
+		Nsec3Narrow:    types.BoolNull(),
+		APIRectify:     types.BoolNull(),
+		PublishCDS:     types.SetNull(types.StringType),
+		PublishCDNSKEY: types.StringNull(),
+		TTL:            types.Int64Null(),
+		LockDNSUpdate:  types.BoolNull(),
 	}
 }
 
