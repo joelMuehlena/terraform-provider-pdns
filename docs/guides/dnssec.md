@@ -653,13 +653,15 @@ a CDS record for it.
 
 There is no shortcut that keeps the zone valid for every resolver: resolvers
 cache the old DNSKEY RRset and signatures until their TTLs expire. RFC 6781
-section 4.2 discusses the trade-off. With Terraform:
+section 4.2 discusses the trade-off.
 
 A compromised key can be used to forge signatures for as long as resolvers
-trust it: while its DNSKEY is published or cached (a ZSK), or while its DS
-record is at the parent or cached (a KSK or CSK). **Deactivating it does not
-help** and only makes the zone fail sooner for resolvers whose caches do not
-have the new key yet; what ends the trust is removing the key or its DS record.
+trust it: while its DNSKEY is in the zone's DNSKEY RRset or in caches, and for
+a KSK or CSK also while its DS record is at the parent or in caches.
+**Deactivating it does not help**: what ends the trust is removing the key and
+its DS record. Deactivating it before the new key is in the caches only makes
+the zone bogus for resolvers that cached the DNSKEY RRset without the new key.
+With Terraform:
 
 - **ZSK:** add a new ZSK, active and published, next to the compromised one,
   which keeps signing. Remove the compromised ZSK once the new one is in all
