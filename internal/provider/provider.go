@@ -207,6 +207,7 @@ func (p *PDNSProvider) Resources(ctx context.Context) []func() resource.Resource
 		NewRecordResource,
 		NewTSIGKeyResource,
 		NewZoneTSIGKeyResource,
+		NewDNSSECKeyResource,
 	}
 }
 
