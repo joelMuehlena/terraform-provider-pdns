@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Manages a PowerDNS DNS zone, including its SOA and nameserver (NS) records.
   Dynamic updates: unless the server runs with dnsupdate-require-tsig=yes (PowerDNS 5.0+), a zone without dnsupdate keys accepts unsigned updates from allow-dnsupdate-from. Set that option, or lock_dnsupdate = true on older servers.
-  DNSSEC: sign the zone either with dnssec = true (PowerDNS's default keys) or with pdns_dnssec_key resources, not both. dnssec, nsec3param, nsec3narrow and api_rectify are only changed while they are set; unset, they report the zone's state. dnssec = false deletes all keys of the zone. Before DNSSEC key support, dnssec defaulted to false; configurations without it now leave the zone's DNSSEC state alone, set dnssec = false explicitly to unsign a zone.
+  DNSSEC: sign the zone either with dnssec = true (PowerDNS's default keys) or with pdns_dnssec_key resources, not both. dnssec, nsec3param, nsec3narrow and api_rectify are only changed while they are set; unset, they report the zone's state. dnssec = false deletes all keys of the zone. Before DNSSEC key support, dnssec defaulted to false; configurations without it now leave the zone's DNSSEC state alone, set dnssec = false explicitly to unsign a zone. Earlier examples set dnssec = false: remove it from zones signed with pdns_dnssec_key or outside Terraform.
 ---
 
 # pdns_zone (Resource)
@@ -14,7 +14,7 @@ Manages a PowerDNS DNS zone, including its SOA and nameserver (NS) records.
 
 **Dynamic updates:** unless the server runs with `dnsupdate-require-tsig=yes` (PowerDNS 5.0+), a zone without dnsupdate keys accepts unsigned updates from `allow-dnsupdate-from`. Set that option, or `lock_dnsupdate = true` on older servers.
 
-**DNSSEC:** sign the zone either with `dnssec = true` (PowerDNS's default keys) or with `pdns_dnssec_key` resources, not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` explicitly to unsign a zone.
+**DNSSEC:** sign the zone either with `dnssec = true` (PowerDNS's default keys) or with `pdns_dnssec_key` resources, not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with `pdns_dnssec_key` or outside Terraform.
 
 ## Example Usage
 

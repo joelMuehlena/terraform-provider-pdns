@@ -207,7 +207,8 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they " +
 			"report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` " +
 			"defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` " +
-			"explicitly to unsign a zone.",
+			"explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with " +
+			"`pdns_dnssec_key` or outside Terraform.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The Name of the zone to be created. Must end with a dot",

@@ -102,8 +102,8 @@ full reference.
 
 A zone is signed in one of two ways; do not combine them for one zone:
 
-- `dnssec = true` on `pdns_zone`: PowerDNS adds its default key (one active
-  ECDSA P-256 key) and signs the zone; NSEC3 is set with `nsec3param`, e.g.
+- `dnssec = true` on `pdns_zone`: PowerDNS adds its default keys (with its
+  default settings one active ECDSA P-256 key) and signs the zone; NSEC3 is set with `nsec3param`, e.g.
   `"1 0 0 -"`, in the same apply.
 - `pdns_dnssec_key` resources with `zone = pdns_zone.example.name`, and
   `dnssec` of the zone **not set**: the zone then only reports whether it is
@@ -119,6 +119,11 @@ keys. Configurations that set `dnssec = true` or `false` work as before. To
 unsign a zone whose configuration has no `dnssec`, set `dnssec = false`
 explicitly. The `lifecycle { ignore_changes = [dnssec] }` workaround is no
 longer needed.
+
+Earlier versions of the examples set `dnssec = false`. Remove that line from
+every zone that is signed, or is to be signed, with `pdns_dnssec_key`,
+`pdnsutil` or the API: an explicit `dnssec = false` still deletes all keys of
+the zone on the next apply once a key is active (the plan shows a warning).
 
 ## Securing dynamic updates
 
