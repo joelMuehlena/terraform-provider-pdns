@@ -3,12 +3,13 @@
 # phases/ (see the DNSSEC guide). Terraform cannot wait for TTLs; wait
 # between the applies as the guide says.
 #
+#   export TF_VAR_pdns_api_key=...   # the API key, never in a file
 #   terraform apply -var-file=phases/00-initial.tfvars
 #   terraform apply -var-file=phases/01-zsk-new-dnskey.tfvars
 #   ...
 #
-# The API endpoint and key default to the acceptance test server of this
-# repository (test/acc/run.sh with KEEP=1).
+# The API endpoint defaults to the local acceptance test server of this
+# repository (test/acc/run.sh with KEEP=1, whose API key is acc-test-key).
 
 terraform {
   required_providers {
@@ -18,15 +19,18 @@ terraform {
   }
 }
 
+# Plain HTTP only for a local test server: elsewhere use https://, or the
+# API key and the zone's changes cross the network in clear text.
 variable "pdns_endpoint" {
   type    = string
   default = "http://127.0.0.1:8081"
 }
 
+# No default: pass it in the environment (TF_VAR_pdns_api_key), so that it
+# is in no file of the configuration.
 variable "pdns_api_key" {
   type      = string
   sensitive = true
-  default   = "acc-test-key"
 }
 
 provider "pdns" {
