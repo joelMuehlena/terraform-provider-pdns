@@ -114,7 +114,9 @@ resource "pdns_dnssec_key" "imported" {
 }
 ```
 
-Read the key with `file()` or from an ephemeral resource, or pass it through a
+Keep `.private` files out of version control (e.g. in `.gitignore`) and
+readable only by those who run Terraform: they hold the private key. Read the
+key with `file()` or from an ephemeral resource, or pass it through a
 variable declared `ephemeral = true`. Never through a plain (even `sensitive`)
 variable: saved plan files contain the values of such variables. Write-only
 values are not stored, so a changed `privatekey_wo` is only imported when
@@ -234,9 +236,13 @@ chain of trust. `terraform plan` must show no changes after each apply.
 [`examples/guides/dnssec`](https://github.com/joelmuehlena/terraform-provider-pdns/tree/main/examples/guides/dnssec)
 keeps the keys in a map. Each phase is a `-var-file` from its `phases/`
 directory; it runs through all rollovers below against a PowerDNS server, e.g.
-the acceptance test server of the repository (`KEEP=1 test/acc/run.sh`):
+the acceptance test server of the repository (`KEEP=1 test/acc/run.sh`, API
+key `acc-test-key`; its default endpoint, plain HTTP on `127.0.0.1`, is only
+for such a local test server). Pass the API key in the environment, not in a
+file:
 
 ```shell
+export TF_VAR_pdns_api_key=... # e.g. read from your secret store
 terraform apply -var-file=phases/00-initial.tfvars
 terraform apply -var-file=phases/01-zsk-new-dnskey.tfvars
 # wait, check, and so on
@@ -248,12 +254,13 @@ terraform apply -var-file=phases/01-zsk-new-dnskey.tfvars
 # phases/ (see the DNSSEC guide). Terraform cannot wait for TTLs; wait
 # between the applies as the guide says.
 #
+#   export TF_VAR_pdns_api_key=...   # the API key, never in a file
 #   terraform apply -var-file=phases/00-initial.tfvars
 #   terraform apply -var-file=phases/01-zsk-new-dnskey.tfvars
 #   ...
 #
-# The API endpoint and key default to the acceptance test server of this
-# repository (test/acc/run.sh with KEEP=1).
+# The API endpoint defaults to the local acceptance test server of this
+# repository (test/acc/run.sh with KEEP=1, whose API key is acc-test-key).
 
 terraform {
   required_providers {
@@ -263,15 +270,18 @@ terraform {
   }
 }
 
+# Plain HTTP only for a local test server: elsewhere use https://, or the
+# API key and the zone's changes cross the network in clear text.
 variable "pdns_endpoint" {
   type    = string
   default = "http://127.0.0.1:8081"
 }
 
+# No default: pass it in the environment (TF_VAR_pdns_api_key), so that it
+# is in no file of the configuration.
 variable "pdns_api_key" {
   type      = string
   sensitive = true
-  default   = "acc-test-key"
 }
 
 provider "pdns" {

@@ -62,6 +62,8 @@ resource "pdns_dnssec_key" "rsa" {
 # .private file) or `pdnsutil zone export-key`. privatekey_wo is write-only
 # (Terraform/OpenTofu >= 1.11): it is never stored in state or plan. Take it
 # from a file or an ephemeral source, not from a literal in the configuration.
+# Keep the .private file out of version control (e.g. in .gitignore): it is
+# the private key.
 # Pass it through a variable only if that is `ephemeral = true`: saved plan
 # files contain the values of other variables, also sensitive ones.
 resource "pdns_dnssec_key" "imported" {

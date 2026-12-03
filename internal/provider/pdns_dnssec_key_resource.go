@@ -410,7 +410,7 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 					"Only imported when the key is created, see `privatekey_wo_version`. Requires Terraform >= 1.11 or "+
 					"OpenTofu >= 1.11. Read the key with `file()` or from an ephemeral resource; if it is passed through an "+
 					"input variable, declare the variable `ephemeral = true`, as saved plan files contain the values of other "+
-					"variables (also `sensitive` ones).", iscAlgorithmNumbers(), maxISCPrivateKeyLength>>10),
+					"variables (also `sensitive` ones). Keep key files out of version control (e.g. in `.gitignore`).", iscAlgorithmNumbers(), maxISCPrivateKeyLength>>10),
 				Optional:  true,
 				Sensitive: true,
 				WriteOnly: true,
