@@ -37,6 +37,13 @@ type fakePDNS struct {
 	// onPatch, if set, runs for every PATCH before the fake's mutex is taken,
 	// so tests can observe concurrent requests.
 	onPatch func(r *http.Request)
+
+	// reuseCryptoKeyIDs makes DNSSEC key ids reusable like on gsqlite3, see
+	// nextCryptoKeyID. lastCryptoKeyID is the last id given out otherwise;
+	// cryptoKeySerial makes the material of every generated key unique.
+	reuseCryptoKeyIDs bool
+	lastCryptoKeyID   int
+	cryptoKeySerial   int
 }
 
 type fakeZone struct {
@@ -49,6 +56,10 @@ type fakeZone struct {
 	slave    []string
 	metadata map[string][]string
 	masters  []string
+
+	cryptoKeys []*fakeCryptoKey
+	// rectified counts the PUT /rectify calls.
+	rectified int
 }
 
 func newFakePDNS(t *testing.T) *fakePDNS {
@@ -143,8 +154,8 @@ func (f *fakePDNS) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveZones handles /zones[/{id}[/metadata/{kind}]] and reports whether
-// state was modified.
+// serveZones handles /zones[/{id}[/metadata/{kind}|/cryptokeys[/{id}]|/rectify]]
+// and reports whether state was modified.
 func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments []string) bool {
 	if len(segments) == 0 || segments[0] == "" {
 		if r.Method == http.MethodPost {
@@ -162,6 +173,12 @@ func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments [
 
 	if len(segments) == 3 && segments[1] == "metadata" {
 		return f.serveMetadata(w, r, zone, segments[2])
+	}
+	if len(segments) >= 2 && segments[1] == "cryptokeys" {
+		return f.serveCryptoKeys(w, r, zone, segments[2:])
+	}
+	if len(segments) == 2 && segments[1] == "rectify" {
+		return f.serveRectify(w, r, zone)
 	}
 
 	switch r.Method {
@@ -465,6 +482,11 @@ func (f *fakePDNS) zone(name string) (fakeZone, bool) {
 	cp.metadata = map[string][]string{}
 	for k, v := range z.metadata {
 		cp.metadata[k] = slices.Clone(v)
+	}
+	cp.cryptoKeys = nil
+	for _, k := range z.cryptoKeys {
+		ck := *k
+		cp.cryptoKeys = append(cp.cryptoKeys, &ck)
 	}
 	return cp, true
 }
