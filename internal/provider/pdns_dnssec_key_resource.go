@@ -588,6 +588,15 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 
 	var created pdns_client.CryptoKey
 	if privateKey.IsNull() {
+		// ValidateConfig only checks this when privatekey_wo is known at
+		// plan time; without an algorithm, PowerDNS would generate a KSK
+		// with its default algorithm.
+		if plan.Algorithm.IsNull() || plan.Algorithm.IsUnknown() {
+			resp.Diagnostics.AddError("Missing key arguments",
+				"Set either `algorithm`, to let PowerDNS generate the key, or `privatekey_wo` and `privatekey_wo_version`, "+
+					"to import a private key.")
+			return
+		}
 		// The algorithm is always sent: PowerDNS has no default for a ZSK.
 		var err error
 		created, err = r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
@@ -632,6 +641,14 @@ func (r *DNSSECKeyResource) importKey(ctx context.Context, diags *diag.Diagnosti
 	if privateKey.IsUnknown() {
 		diags.AddError("Unknown private key",
 			"`privatekey_wo` is still unknown when the key is created.")
+		return pdns_client.CryptoKey{}, false
+	}
+	// ValidateConfig only checks this when privatekey_wo is known at plan
+	// time. On create, the plan only has a known algorithm or bits if the
+	// configuration sets them.
+	if !plan.Algorithm.IsUnknown() && !plan.Algorithm.IsNull() || !plan.Bits.IsUnknown() && !plan.Bits.IsNull() {
+		diags.AddError("Conflicting key arguments",
+			"`algorithm` and `bits` cannot be set together with `privatekey_wo`: PowerDNS takes them from the key.")
 		return pdns_client.CryptoKey{}, false
 	}
 	key, err := parseISCPrivateKey(privateKey.ValueString())
