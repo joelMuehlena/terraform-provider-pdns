@@ -561,3 +561,55 @@ func TestDNSSECKeyImportUnconfirmedCreate(t *testing.T) {
 		})
 	}
 }
+
+// Create repeats the checks of ValidateConfig that it skips while
+// privatekey_wo is unknown: without them, a key could be generated with
+// PowerDNS's default algorithm, or algorithm and bits sent with a key.
+func TestDNSSECKeyCreateChecksArguments(t *testing.T) {
+	t.Parallel()
+	k := newTestISCKey(t, 13)
+	tests := map[string]struct {
+		privateKey types.String
+		algorithm  types.String
+		bits       types.Int64
+		wantErr    string
+	}{
+		"no algorithm":         {types.StringNull(), types.StringUnknown(), types.Int64Unknown(), "Missing key arguments"},
+		"algorithm and key":    {types.StringValue(k.text), types.StringValue("ecdsa256"), types.Int64Unknown(), "Conflicting key arguments"},
+		"bits and key":         {types.StringValue(k.text), types.StringUnknown(), types.Int64Value(256), "Conflicting key arguments"},
+		"algorithm, no key ok": {types.StringNull(), types.StringValue("ecdsa256"), types.Int64Unknown(), ""},
+		"key ok":               {types.StringValue(k.text), types.StringUnknown(), types.Int64Unknown(), ""},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakePDNS(t)
+			fake.addZone("example.com.")
+			r, _ := newTestDNSSECKeyResource(fake)
+			plan := DNSSECKeyResourceModel{
+				Zone: types.StringValue("example.com."), KeyType: types.StringValue("ksk"), Algorithm: tt.algorithm,
+				Bits: tt.bits, Active: types.BoolValue(false), Published: types.BoolValue(true),
+				ID: types.StringUnknown(), KeyID: types.Int64Unknown(), Flags: types.Int64Unknown(), DNSKey: types.StringUnknown(),
+				ServerKeyType: types.StringUnknown(), DS: types.ListUnknown(types.StringType), CDS: types.ListUnknown(types.StringType),
+				PrivateKeyWO: types.StringNull(), PrivateKeyWOVersion: types.Int64Null(),
+			}
+			config := plan
+			config.PrivateKeyWO = tt.privateKey
+			ctx := context.Background()
+			schema := dnssecKeySchema(t, r)
+			resp := resource.CreateResponse{State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(ctx), nil)}}
+			r.Create(ctx, resource.CreateRequest{Plan: planOf(t, r, plan), Config: configOf(t, r, config)}, &resp)
+
+			keys := fakeCryptoKeys(t, fake, "example.com.")
+			if tt.wantErr == "" {
+				if resp.Diagnostics.HasError() || len(keys) != 1 {
+					t.Errorf("diags = %v, %d keys", resp.Diagnostics, len(keys))
+				}
+				return
+			}
+			if !hasError(resp.Diagnostics, tt.wantErr) || len(keys) != 0 {
+				t.Errorf("diags = %v, %d keys; want %s and no key", resp.Diagnostics, len(keys), tt.wantErr)
+			}
+		})
+	}
+}
