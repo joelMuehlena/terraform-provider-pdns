@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -126,6 +127,10 @@ type DNSSECKeyResourceModel struct {
 	ServerKeyType types.String `tfsdk:"server_key_type"`
 	DS            types.List   `tfsdk:"ds"`
 	CDS           types.List   `tfsdk:"cds"`
+	// PrivateKeyWO is write-only: only the config has it, the plan and
+	// state always hold null.
+	PrivateKeyWO        types.String `tfsdk:"privatekey_wo"`
+	PrivateKeyWOVersion types.Int64  `tfsdk:"privatekey_wo_version"`
 }
 
 // dnssecKeyID is the id of the resource, <zone>/<key_id>.
@@ -135,7 +140,8 @@ func dnssecKeyID(zone string, keyID int) string {
 
 // setFromServer copies a key as PowerDNS returns it into the model. The
 // user's spelling of algorithm and the choice between ksk and csk (which
-// PowerDNS stores alike) are kept.
+// PowerDNS stores alike) are kept, as is privatekey_wo_version, which only
+// the configuration knows.
 func (m *DNSSECKeyResourceModel) setFromServer(zone string, k pdns_client.CryptoKey) {
 	m.ID = types.StringValue(dnssecKeyID(zone, k.ID))
 	m.KeyID = types.Int64Value(int64(k.ID))
@@ -151,6 +157,8 @@ func (m *DNSSECKeyResourceModel) setFromServer(zone string, k pdns_client.Crypto
 	m.ServerKeyType = types.StringValue(k.KeyType)
 	m.DS = stringList(k.DS)
 	m.CDS = stringList(k.CDS)
+	// Never stored; PowerDNS does not return it in this form anyway.
+	m.PrivateKeyWO = types.StringNull()
 }
 
 // stringList returns a known list, empty for nil.
@@ -186,6 +194,40 @@ var requiresReplaceUnlessAlgorithmAlias = stringplanmodifier.RequiresReplaceIf(
 	"Changing the algorithm replaces the key; another spelling of the same algorithm changes in place.",
 )
 
+// requiresReplaceUnlessSameImportedKey replaces the key when
+// privatekey_wo_version changes, unless privatekey_wo is the key the resource
+// already has. That is the case after `terraform import`, which cannot set
+// privatekey_wo_version, or when a key PowerDNS generated is taken over as an
+// imported one; re-importing the same key would only change its id.
+var requiresReplaceUnlessSameImportedKey = int64planmodifier.RequiresReplaceIf(
+	func(ctx context.Context, req planmodifier.Int64Request, resp *int64planmodifier.RequiresReplaceIfFuncResponse) {
+		var state DNSSECKeyResourceModel
+		var privateKey types.String
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("privatekey_wo"), &privateKey)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.RequiresReplace = !isStateKey(state, privateKey)
+	},
+	"Changing the version imports privatekey_wo, which replaces the key, unless privatekey_wo is the key the resource already has.",
+	"Changing the version imports `privatekey_wo`, which replaces the key, unless `privatekey_wo` is the key the resource already has.",
+)
+
+// isStateKey reports whether privateKey is known to be the key in state: its
+// public key and flags match the DNSKEY in state. It is false for an Ed448
+// key, whose public key the provider cannot derive.
+func isStateKey(state DNSSECKeyResourceModel, privateKey types.String) bool {
+	if privateKey.IsNull() || privateKey.IsUnknown() || state.DNSKey.ValueString() == "" {
+		return false
+	}
+	key, err := parseISCPrivateKey(privateKey.ValueString())
+	if err != nil || !key.canVerify() {
+		return false
+	}
+	return key.checkDNSKey(int(state.Flags.ValueInt64()), state.DNSKey.ValueString()) == nil
+}
+
 func dnssecKeyTypeReplaces(state, plan types.String) bool {
 	return plan.IsUnknown() || dnssecKeyFlags(state.ValueString()) != dnssecKeyFlags(plan.ValueString())
 }
@@ -196,8 +238,10 @@ func dnssecAlgorithmReplaces(state, plan types.String) bool {
 
 func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a DNSSEC key (cryptokey) of a zone. PowerDNS generates the key pair; the private key never " +
-			"leaves PowerDNS through this resource and is not stored in state.\n\n" +
+		MarkdownDescription: "Manages a DNSSEC key (cryptokey) of a zone. Either PowerDNS generates the key pair (set `algorithm`), " +
+			"or the resource imports an existing private key through the write-only `privatekey_wo` (requires Terraform >= 1.11 " +
+			"or OpenTofu >= 1.11). Private keys never leave PowerDNS through this resource, and `privatekey_wo` is not stored in " +
+			"state or plan.\n\n" +
 			"A zone is signed as soon as one of its keys is `active`. PowerDNS does not rectify a zone after key changes, " +
 			"so the provider rectifies it after every create, update and delete (except for pre-signed zones).\n\n" +
 			"**With `pdns_zone`:** leave `dnssec` of the zone unset and add `lifecycle { ignore_changes = [dnssec] }` to it. " +
@@ -215,7 +259,24 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the " +
 			"new key, wait, switch `active`, wait, remove the old key), set `lifecycle { create_before_destroy = true }` " +
 			"so that a replacement adds the new key first, and `lifecycle { prevent_destroy = true }` on keys whose DS " +
-			"is at the parent.",
+			"is at the parent.\n\n" +
+			"**Importing a private key:** set `privatekey_wo` to the key in the ISC format of `dnssec-keygen` and `pdnsutil " +
+			"zone export-key` (`Private-key-format: v1.2` with `Algorithm:` and the key fields), and `privatekey_wo_version` " +
+			"to any number, and leave `algorithm` and `bits` unset: PowerDNS takes them from the key and reports them. The " +
+			"provider checks the key before it sends it, and verifies that the DNSKEY PowerDNS stored is the public key of " +
+			"the private key (PowerDNS itself stores some malformed keys with an empty public key); otherwise it deletes the " +
+			"new key again and fails. Flags in the key text are ignored, `key_type` decides them. As write-only values are " +
+			"not stored, a changed `privatekey_wo` is only imported when `privatekey_wo_version` changes too, which replaces " +
+			"the key: by default Terraform deletes the old key first, with the consequences described above. To roll an " +
+			"imported key, add the new key as another resource (e.g. a `for_each` over the key versions) and remove the old one " +
+			"in a later apply, or at least set `lifecycle { create_before_destroy = true }`. The provider warns at plan time " +
+			"when `privatekey_wo` no longer matches the key in PowerDNS while `privatekey_wo_version` is unchanged.\n\n" +
+			"**`terraform import` of an imported key:** the import cannot know that the key came from `privatekey_wo`, so " +
+			"`privatekey_wo_version` is not set in state. The next plan compares `privatekey_wo` from the configuration with " +
+			"the DNSKEY of the key: if it is the same key, only `privatekey_wo_version` is set in state, without replacing the " +
+			"key; otherwise the key is replaced. Ed448 keys cannot be compared, so the provider replaces them; to keep an " +
+			"imported Ed448 key, add `lifecycle { ignore_changes = [privatekey_wo_version] }` before the apply (it also " +
+			"keeps later changes of the version from importing a new key, until it is removed again).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Identifier of the key in the form `<zone>/<key_id>`.",
@@ -252,10 +313,14 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 					"Which algorithms are available depends on how PowerDNS was built (`pdnsutil list-algorithms`). "+
 					"`ecdsa256` and `ed25519` are good defaults; the SHA-1 based `rsasha1` and `rsasha1-nsec3-sha1` "+
 					"should not be used for new keys (RFC 8624). Changing the algorithm replaces the key; another "+
-					"spelling of the same algorithm (e.g. `ecdsa256` and `ecdsap256sha256`) changes in place.",
+					"spelling of the same algorithm (e.g. `ecdsa256` and `ecdsap256sha256`) changes in place. "+
+					"Exactly one of `algorithm` and `privatekey_wo` must be set; with `privatekey_wo`, the algorithm of "+
+					"the imported key is reported here in lower case.",
 					strings.Join(dnssecAlgorithmNames(), "`, `")),
-				Required: true,
+				Optional: true,
+				Computed: true,
 				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
 					requiresReplaceUnlessAlgorithmAlias,
 				},
 				Validators: []validator.String{
@@ -265,7 +330,7 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"bits": schema.Int64Attribute{
 				MarkdownDescription: "Size of the key in bits. Required for the RSA algorithms (1024 to 4096; use at least 2048, " +
 					"or rather an ECDSA or EdDSA algorithm) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it " +
-					"replaces the key.",
+					"replaces the key. Not allowed with `privatekey_wo`; the size of the imported key is reported here.",
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.Int64{
@@ -331,6 +396,36 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 				ElementType: types.StringType,
 				Computed:    true,
 			},
+			"privatekey_wo": schema.StringAttribute{
+				MarkdownDescription: fmt.Sprintf("Private key to import, as a write-only attribute: it is never stored in "+
+					"plan or state. ISC format as written by `dnssec-keygen` (`.private` file) and `pdnsutil zone export-key`: "+
+					"`Private-key-format: v1.2` (or v1.3) on the first line, then `Algorithm:` (one of %s) and the fields of "+
+					"the algorithm, base64 encoded: `PrivateKey` for ECDSA and EdDSA; `Modulus`, `PublicExponent`, "+
+					"`PrivateExponent`, `Prime1`, `Prime2`, `Exponent1`, `Exponent2` and `Coefficient` for RSA (1024 to 4096 "+
+					"bits). At most %d KiB. Requires `privatekey_wo_version`, and `algorithm` and `bits` must not be set. "+
+					"Only imported when the key is created, see `privatekey_wo_version`. Requires Terraform >= 1.11 or "+
+					"OpenTofu >= 1.11.", iscAlgorithmNumbers(), maxISCPrivateKeyLength>>10),
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				// Checked in ValidateConfig, whose errors are not tied to
+				// this attribute: Terraform would show its line of the
+				// configuration with them, which holds the key if it is
+				// written there literally.
+			},
+			"privatekey_wo_version": schema.Int64Attribute{
+				MarkdownDescription: "Version of `privatekey_wo`. As write-only values are not stored, changing this value is " +
+					"what imports a changed `privatekey_wo`: it replaces the key, see the notes on replacement above. If " +
+					"`privatekey_wo` is still the key the resource has (the same DNSKEY), e.g. after `terraform import`, a " +
+					"change only updates the state.",
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{
+					requiresReplaceUnlessSameImportedKey,
+				},
+				Validators: []validator.Int64{
+					int64validator.AlsoRequires(path.MatchRoot("privatekey_wo")),
+				},
+			},
 		},
 	}
 }
@@ -340,6 +435,38 @@ func (r *DNSSECKeyResource) ValidateConfig(ctx context.Context, req resource.Val
 
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// A value that is unknown during validation is checked again once it is
+	// known, at the latest in Create.
+	switch {
+	case data.PrivateKeyWO.IsUnknown() || data.Algorithm.IsUnknown():
+	case !data.PrivateKeyWO.IsNull() && !data.Algorithm.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("algorithm"), "Conflicting key arguments",
+			"`algorithm` cannot be set together with `privatekey_wo`: PowerDNS takes the algorithm of an imported key "+
+				"from the key, and rejects a request with both.")
+	case data.PrivateKeyWO.IsNull() && data.Algorithm.IsNull():
+		resp.Diagnostics.AddAttributeError(path.Root("algorithm"), "Missing key arguments",
+			"Set either `algorithm`, to let PowerDNS generate the key, or `privatekey_wo` and `privatekey_wo_version`, "+
+				"to import a private key.")
+	}
+
+	if !data.PrivateKeyWO.IsNull() {
+		if data.PrivateKeyWOVersion.IsNull() {
+			resp.Diagnostics.AddError("Missing privatekey_wo_version",
+				"`privatekey_wo` requires `privatekey_wo_version`: as write-only values are not stored, changing the "+
+					"version is what makes Terraform import a changed key.")
+		}
+		if !data.Bits.IsNull() {
+			resp.Diagnostics.AddAttributeError(path.Root("bits"), "Key size not allowed",
+				"`bits` cannot be set together with `privatekey_wo`: the size of an imported key is that of the key.")
+		}
+		if !data.PrivateKeyWO.IsUnknown() {
+			if _, err := parseISCPrivateKey(data.PrivateKeyWO.ValueString()); err != nil {
+				addInvalidPrivateKeyError(&resp.Diagnostics, err)
+			}
+		}
 		return
 	}
 
@@ -358,18 +485,35 @@ func (r *DNSSECKeyResource) ValidateConfig(ctx context.Context, req resource.Val
 	}
 }
 
-// ModifyPlan warns when an active key is about to be replaced. The
-// attribute plan modifiers decide the replacement; this repeats their
-// checks, as a resource's ModifyPlan does not see their result.
+// ModifyPlan warns when an active key is about to be replaced, and when
+// privatekey_wo no longer is the key in state while its version is
+// unchanged. The attribute plan modifiers decide the replacement; this
+// repeats their checks, as a resource's ModifyPlan does not see their result.
 func (r *DNSSECKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
 
 	var state, plan DNSSECKeyResourceModel
+	var privateKey types.String
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() || !state.Active.ValueBool() {
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("privatekey_wo"), &privateKey)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	versionChanged := !plan.PrivateKeyWOVersion.Equal(state.PrivateKeyWOVersion)
+	if !versionChanged && !privateKey.IsNull() && !privateKey.IsUnknown() && !isStateKey(state, privateKey) {
+		if key, err := parseISCPrivateKey(privateKey.ValueString()); err == nil && key.canVerify() {
+			resp.Diagnostics.AddWarning("Private key not imported",
+				fmt.Sprintf("`privatekey_wo` is not the DNSSEC key %s in PowerDNS (its DNSKEY differs), but Terraform "+
+					"only imports `privatekey_wo` when `privatekey_wo_version` changes. Change `privatekey_wo_version` to "+
+					"replace the key with this one, or restore the previous private key.", state.ID.ValueString()))
+		}
+	}
+
+	if !state.Active.ValueBool() {
 		return
 	}
 
@@ -385,6 +529,9 @@ func (r *DNSSECKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 	if !plan.Bits.Equal(state.Bits) {
 		changed = append(changed, "bits")
+	}
+	if versionChanged && !isStateKey(state, privateKey) {
+		changed = append(changed, "privatekey_wo_version")
 	}
 	if len(changed) == 0 {
 		return
@@ -418,8 +565,11 @@ func (r *DNSSECKeyResource) Configure(ctx context.Context, req resource.Configur
 
 func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan DNSSECKeyResourceModel
+	var privateKey types.String
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	// Write-only values are only available in the config, never in the plan.
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("privatekey_wo"), &privateKey)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -433,22 +583,152 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 	unlock := r.providerData.lockZone(zone)
 	defer unlock()
 
-	// The algorithm is always sent: PowerDNS has no default for a ZSK.
-	created, err := r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
-		KeyType:   plan.KeyType.ValueString(),
-		Active:    plan.Active.ValueBool(),
-		Published: plan.Published.ValueBool(),
-		Algorithm: plan.Algorithm.ValueString(),
-		Bits:      int(plan.Bits.ValueInt64()),
-	})
-	if handleClientError(&resp.Diagnostics, err) {
-		return
+	var created pdns_client.CryptoKey
+	if privateKey.IsNull() {
+		// The algorithm is always sent: PowerDNS has no default for a ZSK.
+		var err error
+		created, err = r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
+			KeyType:   plan.KeyType.ValueString(),
+			Active:    plan.Active.ValueBool(),
+			Published: plan.Published.ValueBool(),
+			Algorithm: plan.Algorithm.ValueString(),
+			Bits:      int(plan.Bits.ValueInt64()),
+		})
+		if handleClientError(&resp.Diagnostics, err) {
+			return
+		}
+	} else {
+		var ok bool
+		if created, ok = r.importKey(ctx, &resp.Diagnostics, plan, privateKey); !ok {
+			return
+		}
 	}
 
 	plan.setFromServer(zone, created)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 
 	r.rectify(ctx, &resp.Diagnostics, zone)
+}
+
+// importKey imports privateKey (privatekey_wo) as a new key of the zone,
+// under the zone lock. It creates the key inactive and unpublished, checks
+// that PowerDNS stored the public key of privateKey, and only then sets
+// active and published as planned, so that a key PowerDNS mangled is never
+// used. A key that fails the check is deleted again. It returns false if the
+// import failed; nothing is then left behind, unless the deletion failed too,
+// which the error reports.
+//
+// The private key must not reach any diagnostic or log: the request is
+// built inline (see pdns_client.CryptoKeyCreate) and errors are passed
+// through redactPrivateKey.
+func (r *DNSSECKeyResource) importKey(ctx context.Context, diags *diag.Diagnostics, plan DNSSECKeyResourceModel, privateKey types.String) (pdns_client.CryptoKey, bool) {
+	client := r.providerData.pdnsClient
+	zone, flags := plan.Zone.ValueString(), dnssecKeyFlags(plan.KeyType.ValueString())
+
+	if privateKey.IsUnknown() {
+		diags.AddError("Unknown private key",
+			"`privatekey_wo` is still unknown when the key is created.")
+		return pdns_client.CryptoKey{}, false
+	}
+	key, err := parseISCPrivateKey(privateKey.ValueString())
+	if err != nil {
+		addInvalidPrivateKeyError(diags, err)
+		return pdns_client.CryptoKey{}, false
+	}
+
+	// PowerDNS rejects algorithm and bits together with a private key.
+	created, err := client.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
+		KeyType:    plan.KeyType.ValueString(),
+		Active:     false,
+		Published:  false,
+		PrivateKey: privateKey.ValueString(),
+	})
+	if handleClientError(diags, redactPrivateKey(err, privateKey.ValueString())) {
+		return pdns_client.CryptoKey{}, false
+	}
+
+	if err := key.checkDNSKey(flags, created.DNSKey); err != nil {
+		r.deleteImportedKey(ctx, diags, zone, created.ID, "Private key not imported",
+			fmt.Sprintf("PowerDNS accepted `privatekey_wo`, but the DNSKEY it stored for it is not the public key of the "+
+				"private key (%s); PowerDNS does not reject every malformed key. Check that `privatekey_wo` is a complete key "+
+				"of the algorithm in its `Algorithm:` line.", err))
+		return pdns_client.CryptoKey{}, false
+	}
+
+	if !plan.Active.ValueBool() && !plan.Published.ValueBool() {
+		return created, true
+	}
+	if err := client.UpdateCryptoKey(ctx, zone, created.ID, plan.Active.ValueBool(), plan.Published.ValueBool()); err != nil {
+		r.deleteImportedKey(ctx, diags, zone, created.ID, "DNSSEC key not activated",
+			fmt.Sprintf("The private key was imported, but setting `active` and `published` failed: %s", err))
+		return pdns_client.CryptoKey{}, false
+	}
+	keys, err := client.ListCryptoKeys(ctx, zone)
+	if handleClientError(diags, err) {
+		r.deleteImportedKey(ctx, diags, zone, created.ID, "", "")
+		return pdns_client.CryptoKey{}, false
+	}
+	updated, ok := findCryptoKey(keys, created.ID)
+	if !ok || updated.DNSKey != created.DNSKey {
+		handleClientError(diags, &pdns_client.PDNSCryptoKeyNotFoundError{ZoneID: zone, KeyID: created.ID})
+		return pdns_client.CryptoKey{}, false
+	}
+	return updated, true
+}
+
+// deleteImportedKey deletes a key that importKey created but cannot hand
+// over, and reports why with summary and detail (none if summary is empty).
+// The deletion is best effort: if it fails, the error says so, so that the
+// key can be removed by hand. It also runs when the apply was cancelled.
+func (r *DNSSECKeyResource) deleteImportedKey(ctx context.Context, diags *diag.Diagnostics, zone string, keyID int, summary, detail string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	err := r.providerData.pdnsClient.DeleteCryptoKey(ctx, zone, keyID)
+	switch {
+	case err == nil || isNotFound(err):
+		if summary != "" {
+			diags.AddError(summary, detail+fmt.Sprintf("\n\nThe new key %d was deleted again.", keyID))
+		}
+	default:
+		if summary == "" {
+			summary = "DNSSEC key not deleted"
+		}
+		diags.AddError(summary, detail+fmt.Sprintf("\n\nDeleting the new key %d of zone %q again failed as well (%s); "+
+			"delete it by hand, e.g. with `pdnsutil zone remove-key %s %d`.", keyID, zone, err, zone, keyID))
+	}
+	r.rectify(ctx, diags, zone)
+}
+
+// addInvalidPrivateKeyError reports a privatekey_wo that parseISCPrivateKey
+// rejected; its errors contain no part of the key. The error is not tied to
+// the attribute, so that Terraform does not show the line of the
+// configuration with it, which can hold the key.
+func addInvalidPrivateKeyError(diags *diag.Diagnostics, err error) {
+	diags.AddError("Invalid private key",
+		fmt.Sprintf("`privatekey_wo` is not a private key PowerDNS can import: %s. Expected the ISC format of "+
+			"`dnssec-keygen` and `pdnsutil zone export-key`, starting with `Private-key-format: v1.2`.", err))
+}
+
+// redactPrivateKey returns err, or a generic error if its message contains
+// a line of the private key or the value of one of its fields, as an error
+// response that echoes the request would. The client already withholds
+// responses that look like they carry a private key; this also covers what
+// it does not recognise. The typed errors of the client carry no response
+// and are returned as they are.
+func redactPrivateKey(err error, privateKey string) error {
+	if err == nil || isNotFound(err) {
+		return err
+	}
+	msg := err.Error()
+	for line := range strings.SplitSeq(privateKey, "\n") {
+		_, value, _ := strings.Cut(line, ":")
+		for _, s := range []string{strings.TrimSpace(line), strings.TrimSpace(value)} {
+			if len(s) >= 8 && strings.Contains(msg, s) {
+				return errors.New("PowerDNS rejected the private key; its answer was withheld, as it contains a part of the key")
+			}
+		}
+	}
+	return err
 }
 
 func (r *DNSSECKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

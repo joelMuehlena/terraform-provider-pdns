@@ -690,7 +690,7 @@ func TestDNSSECKeyResourceReplaceWarning(t *testing.T) {
 			plan := state
 			tt.change(&plan)
 			resp := resource.ModifyPlanResponse{Plan: planOf(t, r, plan)}
-			r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: stateOf(t, r, state), Plan: planOf(t, r, plan)}, &resp)
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: stateOf(t, r, state), Plan: planOf(t, r, plan), Config: configOf(t, r, plan)}, &resp)
 			if resp.Diagnostics.HasError() {
 				t.Fatal(resp.Diagnostics)
 			}
@@ -712,7 +712,7 @@ func TestDNSSECKeyResourceReplaceWarning(t *testing.T) {
 	plan := inactive
 	plan.Zone = types.StringValue("example.org.")
 	resp := resource.ModifyPlanResponse{Plan: planOf(t, r, plan)}
-	r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: stateOf(t, r, inactive), Plan: planOf(t, r, plan)}, &resp)
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: stateOf(t, r, inactive), Plan: planOf(t, r, plan), Config: configOf(t, r, plan)}, &resp)
 	if len(resp.Diagnostics) != 0 {
 		t.Errorf("inactive key: diags = %v", resp.Diagnostics)
 	}
@@ -730,7 +730,7 @@ func TestDNSSECKeyResourceValidation(t *testing.T) {
 		"bad key type":      {`key_type = "KSK"` + "\n" + `algorithm = "ecdsa256"`, `Invalid Attribute Value Match`},
 		"bad algorithm":     {`key_type = "ksk"` + "\n" + `algorithm = "13"`, `Invalid Attribute Value Match`},
 		"gost":              {`key_type = "ksk"` + "\n" + `algorithm = "ecc-gost"`, `Invalid Attribute Value Match`},
-		"no algorithm":      {`key_type = "ksk"`, `Missing required argument`},
+		"no algorithm":      {`key_type = "ksk"`, `Missing key arguments`},
 		"rsa without bits":  {`key_type = "ksk"` + "\n" + `algorithm = "RSASHA256"`, `Missing key size`},
 		"bits for ecdsa":    {`key_type = "ksk"` + "\n" + `algorithm = "ecdsa256"` + "\n" + `bits = 256`, `Key size not allowed`},
 		"bits out of range": {`key_type = "ksk"` + "\n" + `algorithm = "rsasha512"` + "\n" + `bits = 512`, `Invalid Attribute Value`},
@@ -852,6 +852,13 @@ func planOf(t *testing.T, r *DNSSECKeyResource, m DNSSECKeyResourceModel) tfsdk.
 		t.Fatal(diags)
 	}
 	return p
+}
+
+// configOf returns a config with the values of m.
+func configOf(t *testing.T, r *DNSSECKeyResource, m DNSSECKeyResourceModel) tfsdk.Config {
+	t.Helper()
+	p := planOf(t, r, m)
+	return tfsdk.Config(p)
 }
 
 func callDNSSECKeyDelete(t *testing.T, r *DNSSECKeyResource, m DNSSECKeyResourceModel) diag.Diagnostics {

@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -9,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"regexp"
 	"slices"
@@ -27,9 +30,13 @@ type fakeCryptoKey struct {
 	published bool
 	algorithm int
 	bits      int
-	// material stands in for the key pair: the public key in dnskey and the
-	// private key are derived from it.
+	// material stands in for the key pair of a generated key: the public
+	// key in dnskey and the private key are derived from it.
 	material string
+	// publicKey is the public key of an imported key, see
+	// fakeImportCryptoKey; empty if PowerDNS would store an empty one.
+	publicKey []byte
+	imported  bool
 }
 
 // fakeAlgorithms maps the algorithm mnemonics PowerDNS accepts on POST
@@ -154,8 +161,7 @@ func fakeBool(in map[string]json.RawMessage, field string, def bool) bool {
 }
 
 var (
-	fakeISCAlgorithm  = regexp.MustCompile(`(?im)^algorithm:\s*(\d+)`)
-	fakeISCPrivateKey = regexp.MustCompile(`(?im)^privatekey:\s*(\S+)`)
+	fakeISCAlgorithm = regexp.MustCompile(`(?im)^algorithm:\s*(\d+)`)
 )
 
 func (f *fakePDNS) createCryptoKey(w http.ResponseWriter, r *http.Request, zone *fakeZone) bool {
@@ -187,7 +193,16 @@ func (f *fakePDNS) createCryptoKey(w http.ResponseWriter, r *http.Request, zone 
 
 	var msg string
 	if privateKey != "" {
-		msg = fakeImportCryptoKey(key, in, privateKey)
+		f.privateKeys = append(f.privateKeys, privateKey)
+		var status int
+		status, msg = fakeImportCryptoKey(key, in, privateKey)
+		if status != 0 {
+			writeError(w, status, msg)
+			return false
+		}
+		if f.mangleImports {
+			key.publicKey, key.imported = nil, true
+		}
 	} else {
 		msg = fakeGenerateCryptoKey(key, in, keyType)
 		f.cryptoKeySerial++
@@ -205,18 +220,31 @@ func (f *fakePDNS) createCryptoKey(w http.ResponseWriter, r *http.Request, zone 
 }
 
 // fakeImportCryptoKey sets up key from an ISC private key, or returns the
-// error message of PowerDNS.
-func fakeImportCryptoKey(key *fakeCryptoKey, in map[string]json.RawMessage, privateKey string) string {
+// status and error message of PowerDNS 5.1. Like PowerDNS, it derives the
+// public key from the private key without checking it (with Go's crypto
+// packages, independently of the provider's own derivation):
+//   - a base64 field that does not decode, or an ECDSA scalar that is zero,
+//     gives an empty public key (so does a scalar not below the order of the
+//     curve, which PowerDNS reduces instead);
+//   - a missing field gives HTTP 500 ("map::at");
+//   - an Ed448 key, which Go cannot derive, gets a made-up public key of the
+//     right size, as does a key exported from the fake (see cryptoKeyView).
+func fakeImportCryptoKey(key *fakeCryptoKey, in map[string]json.RawMessage, privateKey string) (int, string) {
 	if !fakeNull(in, "algorithm") || !fakeNull(in, "bits") {
-		return "Either you submit just the 'privatekey' field or you leave 'privatekey' empty and submit the other fields."
+		return http.StatusUnprocessableEntity, "Either you submit just the 'privatekey' field or you leave 'privatekey' empty and submit the other fields."
+	}
+	fields := map[string]string{}
+	for line := range strings.SplitSeq(privateKey, "\n") {
+		name, value, _ := strings.Cut(line, ":")
+		fields[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(value)
 	}
 	m := fakeISCAlgorithm.FindStringSubmatch(privateKey)
 	algorithm := 0
 	if m != nil {
 		algorithm, _ = strconv.Atoi(m[1])
 	}
-	if _, ok := fakeAlgorithmNames[algorithm]; !ok || !strings.Contains(privateKey, "Private-key-format:") {
-		return "Key could not be parsed. Make sure your key format is correct."
+	if _, ok := fakeAlgorithmNames[algorithm]; !ok {
+		return http.StatusUnprocessableEntity, "Key could not be parsed. Make sure your key format is correct."
 	}
 	if algorithm == 7 {
 		// Like PowerDNS, which stores an imported algorithm 7 key as 5.
@@ -224,19 +252,61 @@ func fakeImportCryptoKey(key *fakeCryptoKey, in map[string]json.RawMessage, priv
 	}
 	key.algorithm = algorithm
 	key.bits = fakeAlgorithmBits[algorithm]
-	if fakeIsRSA(algorithm) {
-		key.bits = 2048
+	key.imported = true
+
+	field := func(name string) ([]byte, bool) {
+		raw, err := base64.StdEncoding.DecodeString(fields[name])
+		return raw, err == nil
 	}
-	// The same key material imports as the same DNSKEY, whatever the
-	// formatting of the text, and a key exported from the fake (see
-	// cryptoKeyView) imports with its DNSKEY.
-	key.material = strings.Join(strings.Fields(fakeISCAlgorithm.ReplaceAllString(privateKey, "")), " ")
-	if m := fakeISCPrivateKey.FindStringSubmatch(privateKey); m != nil {
-		if material, err := base64.StdEncoding.DecodeString(m[1]); err == nil {
-			key.material = string(material)
+	required := []string{"privatekey"}
+	if fakeIsRSA(algorithm) {
+		required = []string{"modulus", "publicexponent", "privateexponent", "prime1", "prime2", "exponent1", "exponent2", "coefficient"}
+	}
+	for _, name := range required {
+		if _, ok := fields[name]; !ok {
+			return http.StatusInternalServerError, "map::at"
+		}
+		if _, ok := field(name); !ok {
+			return 0, ""
 		}
 	}
-	return ""
+
+	if fakeIsRSA(algorithm) {
+		n, _ := field("modulus")
+		e, _ := field("publicexponent")
+		key.bits = new(big.Int).SetBytes(n).BitLen()
+		key.publicKey = append(append([]byte{byte(len(e))}, e...), n...)
+		return 0, ""
+	}
+	scalar, _ := field("privatekey")
+	if material, ok := strings.CutPrefix(string(scalar), "generated-"); ok {
+		// Exported from the fake: import it with its DNSKEY.
+		key.material = "generated-" + material
+		key.imported = false
+		return 0, ""
+	}
+	switch algorithm {
+	case 13, 14:
+		curve, size := ecdh.P256(), 32
+		if algorithm == 14 {
+			curve, size = ecdh.P384(), 48
+		}
+		if len(scalar) > size {
+			return http.StatusUnprocessableEntity, "OpenSSL ECDSA: Could not get private key parameter"
+		}
+		if private, err := curve.NewPrivateKey(append(make([]byte, size-len(scalar)), scalar...)); err == nil {
+			key.publicKey = private.PublicKey().Bytes()[1:]
+		}
+	case 15:
+		if len(scalar) != ed25519.SeedSize {
+			return http.StatusUnprocessableEntity, "Key could not be parsed. Make sure your key format is correct."
+		}
+		key.publicKey = ed25519.NewKeyFromSeed(scalar).Public().(ed25519.PublicKey)
+	case 16:
+		sum := sha512.Sum512(scalar)
+		key.publicKey = sum[:57]
+	}
+	return 0, ""
 }
 
 // fakeGenerateCryptoKey sets the algorithm and size of a key to generate, or
@@ -324,8 +394,12 @@ func (z *fakeZone) cryptoKeyType(key *fakeCryptoKey) string {
 // csk, cds only if PUBLISH-CDS selects some of its digests, privatekey only
 // for a single key.
 func (z *fakeZone) cryptoKeyView(key *fakeCryptoKey, withPrivateKey bool) map[string]any {
-	pub := sha256.Sum256([]byte(key.material))
-	dnskey := fmt.Sprintf("%d 3 %d %s", key.flags, key.algorithm, base64.StdEncoding.EncodeToString(pub[:]))
+	sum := sha256.Sum256([]byte(key.material))
+	pub := sum[:]
+	if key.imported {
+		pub = key.publicKey
+	}
+	dnskey := fmt.Sprintf("%d 3 %d %s", key.flags, key.algorithm, base64.StdEncoding.EncodeToString(pub))
 	keyType := z.cryptoKeyType(key)
 	out := map[string]any{
 		"type":      "Cryptokey",
@@ -339,7 +413,7 @@ func (z *fakeZone) cryptoKeyView(key *fakeCryptoKey, withPrivateKey bool) map[st
 		"bits":      key.bits,
 	}
 	if keyType != "zsk" {
-		tag := int(pub[0])<<8 | int(pub[1])
+		tag := int(sum[0])<<8 | int(sum[1])
 		sum256 := sha256.Sum256([]byte(dnskey))
 		sum384 := sha512.Sum384([]byte(dnskey))
 		ds := []string{
