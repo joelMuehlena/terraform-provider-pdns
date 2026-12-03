@@ -22,7 +22,8 @@ resource "pdns_dnssec_key" "ksk" {
   algorithm = "ecdsa256"
   active    = true
 
-  # Its DS is at the parent: never replace it by accident, roll it in stages.
+  # Its DS is at the parent: never replace it by accident, roll it in stages
+  # (see the DNSSEC guide).
   lifecycle {
     prevent_destroy = true
   }

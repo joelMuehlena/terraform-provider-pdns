@@ -7,7 +7,8 @@ package provider
 //	PDNS_ACC_ENDPOINT  base URL of the HTTP API, e.g. http://127.0.0.1:8081
 //	PDNS_ACC_API_KEY   API key
 //	PDNS_ACC_DNS_ADDR  optional host:port of the DNS listener, enables the
-//	                   RFC2136 update checks, e.g. 127.0.0.1:15353
+//	                   checks over DNS (RFC2136 updates, CDS/CDNSKEY, DNSSEC
+//	                   signatures), e.g. 127.0.0.1:15353
 //
 // Otherwise they are skipped. `mise run testacc` starts a server in a container
 // (see test/acc) and runs them. Every test uses its own random zone and key

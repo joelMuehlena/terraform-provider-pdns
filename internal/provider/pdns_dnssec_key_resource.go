@@ -241,7 +241,7 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 		MarkdownDescription: "Manages a DNSSEC key (cryptokey) of a zone. Either PowerDNS generates the key pair (set `algorithm`), " +
 			"or the resource imports an existing private key through the write-only `privatekey_wo` (requires Terraform >= 1.11 " +
 			"or OpenTofu >= 1.11). Private keys never leave PowerDNS through this resource, and `privatekey_wo` is not stored in " +
-			"state or plan.\n\n" +
+			"state or plan. The [DNSSEC guide](../guides/dnssec.md) shows how to sign zones and roll keys.\n\n" +
 			"A zone is signed as soon as one of its keys is `active`. PowerDNS does not rectify a zone after key changes, " +
 			"so the provider rectifies it after every create, update and delete (except for pre-signed zones).\n\n" +
 			"**With `pdns_zone`:** leave `dnssec` of the zone unset. The zone then reports `dnssec = true` once a key is " +
@@ -256,7 +256,8 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, " +
 			"the DS record at the parent no longer matches the new key and validating resolvers fail to resolve the zone. " +
 			"The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the " +
-			"new key, wait, switch `active`, wait, remove the old key), set `lifecycle { create_before_destroy = true }` " +
+			"new key, wait, switch `active`, wait, remove the old key; the [DNSSEC guide](../guides/dnssec.md) has the " +
+			"phases and waits of each rollover), set `lifecycle { create_before_destroy = true }` " +
 			"so that a replacement adds the new key first, and `lifecycle { prevent_destroy = true }` on keys whose DS " +
 			"is at the parent.\n\n" +
 			"**Importing a private key:** set `privatekey_wo` to the key in the ISC format of `dnssec-keygen` and `pdnsutil " +

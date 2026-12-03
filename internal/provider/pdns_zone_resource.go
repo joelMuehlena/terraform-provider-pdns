@@ -212,9 +212,9 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` " +
 			"defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` " +
 			"explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with " +
-			"`pdns_dnssec_key` or outside Terraform.\n\n" +
+			"`pdns_dnssec_key` or outside Terraform. See the [DNSSEC guide](../guides/dnssec.md).\n\n" +
 			"**CDS/CDNSKEY:** `publish_cds` and `publish_cdnskey` publish the records a parent that scans for them uses to " +
-			"update the zone's DS records (e.g. in a KSK rollover). They are only changed and reported while set; removing " +
+			"update the zone's DS records (e.g. in a KSK rollover, see the DNSSEC guide). They are only changed and reported while set; removing " +
 			"them from the configuration removes the metadata.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
@@ -237,7 +237,7 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "Whether the zone is DNSSEC signed. PowerDNS reports a zone as signed while it has at least one " +
 					"active key (or is pre-signed). When not set, the provider does not change the zone's DNSSEC state and only reports it: " +
 					"set it to manage the zone's keys through PowerDNS's defaults, leave it unset when the keys are managed with " +
-					"`pdns_dnssec_key` or outside Terraform.\n\n" +
+					"`pdns_dnssec_key` or outside Terraform. See the [DNSSEC guide](../guides/dnssec.md).\n\n" +
 					"`true`: on a zone without an active key, PowerDNS adds its default keys (`default-ksk-algorithm`, " +
 					"`default-zsk-algorithm`; by default one active ECDSA P-256 key, reported as CSK), also when the zone has " +
 					"inactive keys. On a zone that has an active key, nothing changes.\n\n" +
