@@ -365,7 +365,39 @@ func (f *fakePDNS) patchZone(w http.ResponseWriter, r *http.Request, zone *fakeZ
 	return true
 }
 
+// fakeMetadataKinds are the metadata kinds of PowerDNS 5.1
+// (isValidMetadataKind), true for those that are read-only through the
+// metadata API. X-* kinds are valid as well. Kinds outside this list (e.g.
+// API-RECTIFY, SOA-EDIT-API) are refused by the single-kind endpoint, but
+// listed by GET /metadata.
+var fakeMetadataKinds = map[string]bool{
+	"ALLOW-AXFR-FROM": false, "ALLOW-DNSUPDATE-FROM": false, "ALSO-NOTIFY": false, "AXFR-MASTER-TSIG": true,
+	"AXFR-SOURCE": false, "FORWARD-DNSUPDATE": false, "GSS-ACCEPTOR-PRINCIPAL": false, "GSS-ALLOW-AXFR-PRINCIPAL": false,
+	"IXFR": false, "LUA-AXFR-SCRIPT": true, "NOTIFY-DNSUPDATE": false, "NSEC3NARROW": true, "NSEC3PARAM": true,
+	"PRESIGNED": true, "PUBLISH-CDNSKEY": false, "PUBLISH-CDS": false, "RFC1123-CONFORMANCE": false,
+	"SIGNALING-ZONE": false, "SLAVE-RENOTIFY": false, "SOA-EDIT": true, "SOA-EDIT-DNSUPDATE": false,
+	"TSIG-ALLOW-AXFR": false, "TSIG-ALLOW-DNSUPDATE": false,
+}
+
+// fakeValidMetadataKind reports whether the single-kind endpoint accepts a
+// kind, for reading or for writing.
+func fakeValidMetadataKind(kind string, write bool) bool {
+	if strings.HasPrefix(kind, "X-") {
+		return true
+	}
+	readOnly, ok := fakeMetadataKinds[kind]
+	return ok && (!write || !readOnly)
+}
+
+// serveMetadata handles /zones/{zone}/metadata/{kind} like PowerDNS 5.1: an
+// unknown kind (also when reading) or writing a read-only one is 422
+// "Unsupported metadata kind '<kind>'"; the values are stored as given,
+// without any check, and an empty list (or DELETE, 204) removes the kind.
 func (f *fakePDNS) serveMetadata(w http.ResponseWriter, r *http.Request, zone *fakeZone, kind string) bool {
+	if !fakeValidMetadataKind(kind, r.Method != http.MethodGet) {
+		writeError(w, http.StatusUnprocessableEntity, "Unsupported metadata kind '"+kind+"'")
+		return false
+	}
 	switch r.Method {
 	case http.MethodGet:
 		values := zone.metadata[kind]
@@ -375,17 +407,23 @@ func (f *fakePDNS) serveMetadata(w http.ResponseWriter, r *http.Request, zone *f
 		writeJSON(w, http.StatusOK, pdns_client.Metadata{Kind: kind, Metadata: values})
 		return false
 	case http.MethodPut:
-		var in pdns_client.Metadata
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+		var in struct {
+			Metadata *[]string `json:"metadata"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Metadata == nil {
+			writeError(w, http.StatusUnprocessableEntity, "metadata is not specified or not an array")
 			return false
 		}
-		if len(in.Metadata) == 0 {
+		if len(*in.Metadata) == 0 {
 			delete(zone.metadata, kind)
 		} else {
-			zone.metadata[kind] = in.Metadata
+			zone.metadata[kind] = *in.Metadata
 		}
-		writeJSON(w, http.StatusOK, in)
+		writeJSON(w, http.StatusOK, pdns_client.Metadata{Kind: kind, Metadata: *in.Metadata})
+		return true
+	case http.MethodDelete:
+		delete(zone.metadata, kind)
+		w.WriteHeader(http.StatusNoContent)
 		return true
 	}
 	writeError(w, http.StatusMethodNotAllowed, "Method not allowed")

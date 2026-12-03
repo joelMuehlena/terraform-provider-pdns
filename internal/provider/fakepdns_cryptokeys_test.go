@@ -93,6 +93,10 @@ func (f *fakePDNS) nextCryptoKeyID() int {
 // creation order (PowerDNS 5.1 with gsqlite3 lists keys in no particular
 // order).
 func (f *fakePDNS) serveCryptoKeys(w http.ResponseWriter, r *http.Request, zone *fakeZone, segments []string) bool {
+	if r.Method == http.MethodGet && zone.publishCDSBroken() {
+		writeError(w, http.StatusInternalServerError, "stoull")
+		return false
+	}
 	if len(segments) == 0 || segments[0] == "" {
 		switch r.Method {
 		case http.MethodGet:
@@ -403,6 +407,28 @@ func (z *fakeZone) cryptoKeyType(key *fakeCryptoKey) string {
 	}
 }
 
+// publishCDSDigests returns the digest types of the zone's PUBLISH-CDS as
+// PowerDNS reads them: from the first value only, split at commas and
+// spaces.
+func (z *fakeZone) publishCDSDigests() []string {
+	if len(z.metadata["PUBLISH-CDS"]) == 0 {
+		return nil
+	}
+	return strings.FieldsFunc(z.metadata["PUBLISH-CDS"][0], func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+// publishCDSBroken reports whether PowerDNS fails to list the zone's keys
+// because PUBLISH-CDS holds something that is not a number: HTTP 500
+// "stoull" (verified on 4.9.20, 5.0.10 and 5.1.7).
+func (z *fakeZone) publishCDSBroken() bool {
+	for _, d := range z.publishCDSDigests() {
+		if _, err := strconv.ParseUint(d, 10, 32); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // cryptoKeyView renders a key as the API returns it: ds only for a ksk or
 // csk, cds only if PUBLISH-CDS selects some of its digests, privatekey only
 // for a single key.
@@ -434,10 +460,7 @@ func (z *fakeZone) cryptoKeyView(key *fakeCryptoKey, withPrivateKey bool) map[st
 			fmt.Sprintf("%d %d 4 %s", tag, key.algorithm, hex.EncodeToString(sum384[:])),
 		}
 		out["ds"] = ds
-		var digests []string
-		for _, v := range z.metadata["PUBLISH-CDS"] {
-			digests = append(digests, strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' })...)
-		}
+		digests := z.publishCDSDigests()
 		var cds []string
 		for _, d := range ds {
 			if slices.Contains(digests, strings.Fields(d)[2]) {
