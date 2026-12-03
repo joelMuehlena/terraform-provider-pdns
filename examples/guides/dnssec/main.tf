@@ -53,9 +53,10 @@ variable "keys" {
 }
 
 # CDS digest types for a parent that scans for CDS records, e.g. ["2"]
-# (CDNSKEY records are published along with them); [] publishes none. Unset
-# (null), the provider leaves the zone's PUBLISH-CDS and PUBLISH-CDNSKEY
-# metadata alone, but going from a value to null removes the metadata.
+# (CDNSKEY records are published along with them), or ["0"] to ask the
+# parent to delete the DS records; [] publishes none. Unset (null), the
+# provider leaves the zone's PUBLISH-CDS and PUBLISH-CDNSKEY metadata alone,
+# but going from a value to null removes the metadata.
 variable "publish_cds" {
   type    = set(string)
   default = null
@@ -82,8 +83,12 @@ resource "pdns_zone" "this" {
   # Leave dnssec unset: the keys below sign the zone, and dnssec = false
   # would delete them all.
 
-  publish_cds     = var.publish_cds
-  publish_cdnskey = var.publish_cds == null ? null : (length(var.publish_cds) == 0 ? "" : "1")
+  publish_cds = var.publish_cds
+  publish_cdnskey = (
+    var.publish_cds == null ? null :
+    length(var.publish_cds) == 0 ? "" :
+    contains(var.publish_cds, "0") ? "0" : "1"
+  )
 }
 
 resource "pdns_dnssec_key" "this" {
