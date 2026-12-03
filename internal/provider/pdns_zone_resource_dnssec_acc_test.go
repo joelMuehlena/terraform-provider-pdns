@@ -108,6 +108,65 @@ func TestAccZoneResourceDNSSEC(t *testing.T) {
 	})
 }
 
+// checkAPIRectifyMetadata asserts the API-RECTIFY metadata of a zone, which
+// the zone reports as false also when it is not set (want "").
+func (e *accEnv) checkAPIRectifyMetadata(zone, want string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		metadata, err := e.client.ListZoneMetadata(context.Background(), zone)
+		if err != nil {
+			return err
+		}
+		got := ""
+		for _, md := range metadata {
+			if md.Kind == "API-RECTIFY" && len(md.Metadata) > 0 {
+				got = md.Metadata[0]
+			}
+		}
+		if got != want {
+			return fmt.Errorf("zone %s: API-RECTIFY = %q, want %q", zone, got, want)
+		}
+		return nil
+	}
+}
+
+// TestAccZoneResourceAPIRectifyUnset checks that api_rectify = false is
+// applied to a zone without API-RECTIFY metadata, which PowerDNS reports as
+// api_rectify = false while default-api-rectify (yes) applies.
+func TestAccZoneResourceAPIRectifyUnset(t *testing.T) {
+	env := testAccPreCheck(t)
+	zone := env.zoneName(t, "zone-rectify")
+	config := func(body string) string {
+		return accZoneConfig(env, zone, `
+  nameservers = [{ hostname = "ns1.example.net." }]
+  soa         = { rname = "hostmaster" }
+  `+body)
+	}
+	empty := resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
+
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		CheckDestroy:             env.checkZoneGone(zone),
+		Steps: []resource.TestStep{
+			{
+				Config:           config(""),
+				ConfigPlanChecks: empty,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
+					env.checkAPIRectifyMetadata(zone, ""),
+				),
+			},
+			{
+				Config:           config("api_rectify = false"),
+				ConfigPlanChecks: empty,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("pdns_zone.z", "api_rectify", "false"),
+					env.checkAPIRectifyMetadata(zone, "0"),
+				),
+			},
+		},
+	})
+}
+
 // TestAccZoneResourceNSEC3NeedsSignedZone checks that nsec3param on an
 // unsigned zone fails at plan time, so that PowerDNS does not create the
 // zone and then refuse the parameters.

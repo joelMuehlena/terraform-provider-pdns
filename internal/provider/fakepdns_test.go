@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -163,7 +164,7 @@ func (f *fakePDNS) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveZones handles /zones[/{id}[/metadata/{kind}|/cryptokeys[/{id}]|/rectify]]
+// serveZones handles /zones[/{id}[/metadata[/{kind}]|/cryptokeys[/{id}]|/rectify]]
 // and reports whether state was modified.
 func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments []string) bool {
 	if len(segments) == 0 || segments[0] == "" {
@@ -182,6 +183,10 @@ func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments [
 
 	if len(segments) == 3 && segments[1] == "metadata" {
 		return f.serveMetadata(w, r, zone, segments[2])
+	}
+	if len(segments) == 2 && segments[1] == "metadata" && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, zone.metadataList())
+		return false
 	}
 	if len(segments) >= 2 && segments[1] == "cryptokeys" {
 		return f.serveCryptoKeys(w, r, zone, segments[2:])
@@ -385,6 +390,16 @@ func (f *fakePDNS) serveMetadata(w http.ResponseWriter, r *http.Request, zone *f
 	}
 	writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	return false
+}
+
+// metadataList renders all metadata of the zone as GET /metadata does,
+// including kinds such as API-RECTIFY that the single-kind endpoint refuses.
+func (z *fakeZone) metadataList() []pdns_client.Metadata {
+	out := make([]pdns_client.Metadata, 0, len(z.metadata))
+	for _, kind := range slices.Sorted(maps.Keys(z.metadata)) {
+		out = append(out, pdns_client.Metadata{Kind: kind, Metadata: slices.Clone(z.metadata[kind])})
+	}
+	return out
 }
 
 // serveTSIGKeys handles /tsigkeys[/{id}] and reports whether state was modified.

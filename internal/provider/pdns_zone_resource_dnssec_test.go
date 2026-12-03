@@ -114,7 +114,8 @@ func TestZoneResourceDNSSECUnmanaged(t *testing.T) {
 					tfresource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "false"),
 					tfresource.TestCheckResourceAttr("pdns_zone.z", "nsec3param", ""),
 					tfresource.TestCheckResourceAttr("pdns_zone.z", "nsec3narrow", "false"),
-					tfresource.TestCheckResourceAttr("pdns_zone.z", "api_rectify", "false"),
+					// No API-RECTIFY metadata: default-api-rectify applies.
+					tfresource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
 				),
 			},
 			{
@@ -191,7 +192,7 @@ func TestZoneResourceCreateWithoutDNSSEC(t *testing.T) {
 			Check: tfresource.ComposeAggregateTestCheckFunc(
 				tfresource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "false"),
 				tfresource.TestCheckResourceAttr("pdns_zone.z", "nsec3param", ""),
-				tfresource.TestCheckResourceAttr("pdns_zone.z", "api_rectify", "false"),
+				tfresource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
 				func(*terraform.State) error {
 					for _, field := range []string{"dnssec", "nsec3param", "nsec3narrow", "api_rectify"} {
 						if raw, ok := body[field]; ok {
@@ -413,6 +414,52 @@ func TestZoneResourceAPIRectify(t *testing.T) {
 					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 				Check: checkMetadata(fake, zone, "API-RECTIFY", "1"),
+			},
+		},
+	})
+}
+
+// TestZoneResourceAPIRectifyUnset checks api_rectify on a zone without
+// API-RECTIFY metadata (created without api_rectify, or by older provider
+// versions): PowerDNS reports false for it, but default-api-rectify (yes by
+// default) applies, so it is null, and a configured false is sent.
+func TestZoneResourceAPIRectifyUnset(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	const zone = "example.test."
+	empty := tfresource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config:           zoneConfig(fake, zoneDNSSECBody(``)),
+				ConfigPlanChecks: empty,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
+					checkMetadata(fake, zone, "API-RECTIFY"),
+				),
+			},
+			{
+				// Another change leaves the unset api_rectify null.
+				Config:           zoneConfig(fake, zoneDNSSECBody(`ttl = 7200`)),
+				ConfigPlanChecks: empty,
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckNoResourceAttr("pdns_zone.z", "api_rectify"),
+					checkMetadata(fake, zone, "API-RECTIFY"),
+				),
+			},
+			{
+				Config: zoneConfig(fake, zoneDNSSECBody(`api_rectify = false`)),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply:             []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_zone.z", plancheck.ResourceActionUpdate)},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("pdns_zone.z", "api_rectify", "false"),
+					checkLastPut(fake, zone, `{"api_rectify":false}`),
+					checkMetadata(fake, zone, "API-RECTIFY", "0"),
+				),
 			},
 		},
 	})
@@ -653,7 +700,8 @@ func TestZoneResourceUpgradeStateWithoutDNSSECSettings(t *testing.T) {
 	}
 	var after ZoneResourceModel
 	readResp.State.Get(ctx, &after)
-	if !after.DNSSec.ValueBool() || after.Nsec3Param.ValueString() != "1 0 0 -" || after.Nsec3Narrow.IsNull() || after.APIRectify.IsNull() {
+	// api_rectify stays null: the zone has no API-RECTIFY metadata.
+	if !after.DNSSec.ValueBool() || after.Nsec3Param.ValueString() != "1 0 0 -" || after.Nsec3Narrow.IsNull() || !after.APIRectify.IsNull() {
 		t.Errorf("read: dnssec = %s, nsec3param = %s, nsec3narrow = %s, api_rectify = %s", after.DNSSec, after.Nsec3Param, after.Nsec3Narrow, after.APIRectify)
 	}
 	if z, _ := fake.zone("example.test."); len(z.puts) != 0 || len(z.cryptoKeys) != 1 {

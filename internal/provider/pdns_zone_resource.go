@@ -284,13 +284,12 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"api_rectify": schema.BoolAttribute{
 				MarkdownDescription: "Whether PowerDNS rectifies the zone (the ordername and auth fields DNSSEC needs) after every " +
 					"change through the API, the zone's `API-RECTIFY` metadata. When not set, the provider does not change it and " +
-					"only reports it: `false` is then also reported when the metadata is not set, in which case the server " +
-					"setting `default-api-rectify` applies, which is `yes` by default. Removing it from the configuration " +
-					"leaves the metadata as it is.",
+					"only reports it: `null` when the metadata is not set, in which case the server setting `default-api-rectify` " +
+					"applies, which is `yes` by default. Removing it from the configuration leaves the metadata as it is.",
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.Bool{
-					boolplanmodifier.UseStateForUnknown(),
+					keepStateForUnknown{},
 				},
 			},
 			"nameservers": schema.ListNestedAttribute{
@@ -646,6 +645,26 @@ func nsec3OnUnsignedZone(state, config ZoneResourceModel) bool {
 		!sameNSEC3Param(config.Nsec3Param.ValueString(), state.Nsec3Param.ValueString())
 }
 
+// keepStateForUnknown is UseStateForUnknown that also keeps a null state:
+// api_rectify is null while the zone has no API-RECTIFY metadata, and an
+// update that does not configure it leaves it so.
+type keepStateForUnknown struct{}
+
+func (m keepStateForUnknown) Description(context.Context) string {
+	return "Once set, the value of this attribute in state, also null, does not change unless it is configured."
+}
+
+func (m keepStateForUnknown) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m keepStateForUnknown) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	if req.State.Raw.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	resp.PlanValue = req.StateValue
+}
+
 // known reports whether a value is neither null nor unknown.
 func known(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
 
@@ -743,7 +762,9 @@ func (r *ZoneResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
-	setUnknownZoneSettings(&data, created)
+	if handleClientError(&resp.Diagnostics, r.setUnknownZoneSettings(ctx, &data, created)) {
+		return
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -800,7 +821,7 @@ func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone
 // create_record = false, and changes it on writes, SOA-EDIT-API), and the
 // DNSSEC settings that are not configured are whatever the zone has.
 // Known values stay as planned, as Terraform requires.
-func setUnknownZoneSettings(data *ZoneResourceModel, zone pdns_client.PDNSZone) {
+func (r *ZoneResource) setUnknownZoneSettings(ctx context.Context, data *ZoneResourceModel, zone pdns_client.PDNSZone) error {
 	data.Serial = types.StringValue(strconv.FormatInt(zone.Serial, 10))
 	if data.DNSSec.IsUnknown() {
 		data.DNSSec = types.BoolValue(zone.Dnssec)
@@ -812,8 +833,34 @@ func setUnknownZoneSettings(data *ZoneResourceModel, zone pdns_client.PDNSZone) 
 		data.Nsec3Narrow = types.BoolValue(zone.Nsec3Narrow)
 	}
 	if data.APIRectify.IsUnknown() {
-		data.APIRectify = types.BoolValue(zone.APIRectify != nil && *zone.APIRectify)
+		value, err := r.apiRectifyValue(ctx, zone)
+		if err != nil {
+			return err
+		}
+		data.APIRectify = value
 	}
+	return nil
+}
+
+// apiRectifyValue returns the api_rectify attribute for the zone: its
+// API-RECTIFY metadata. The zone reports false both for "0" and for no
+// metadata, in which case PowerDNS applies default-api-rectify (yes by
+// default) instead; the metadata list tells them apart. No metadata is
+// null, so that a configured false differs from the state and is sent.
+func (r *ZoneResource) apiRectifyValue(ctx context.Context, zone pdns_client.PDNSZone) (types.Bool, error) {
+	if zone.APIRectify != nil && *zone.APIRectify {
+		return types.BoolValue(true), nil
+	}
+	metadata, err := r.providerData.pdnsClient.ListZoneMetadata(ctx, zone.Name)
+	if err != nil {
+		return types.BoolNull(), err
+	}
+	for _, md := range metadata {
+		if strings.EqualFold(md.Kind, "API-RECTIFY") {
+			return types.BoolValue(slices.Equal(md.Metadata, []string{"1"})), nil
+		}
+	}
+	return types.BoolNull(), nil
 }
 
 // createLocked finishes the create of a zone that never accepts unlocked
@@ -954,7 +1001,11 @@ func (r *ZoneResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	// metadata holds.
 	data.Nsec3Param = nsec3ParamValue(zone.Nsec3Param, data.Nsec3Param)
 	data.Nsec3Narrow = types.BoolValue(zone.Nsec3Narrow)
-	data.APIRectify = types.BoolValue(zone.APIRectify != nil && *zone.APIRectify)
+	apiRectify, err := r.apiRectifyValue(ctx, zone)
+	if handleClientError(&resp.Diagnostics, err) {
+		return
+	}
+	data.APIRectify = apiRectify
 	data.Kind = types.StringValue(zone.Kind)
 	data.Name = zoneNameValue(zone.Name, data.Name)
 	data.Serial = types.StringValue(fmt.Sprintf("%d", zone.Serial))
@@ -1070,7 +1121,9 @@ func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
-	setUnknownZoneSettings(&plan, zone)
+	if handleClientError(&resp.Diagnostics, r.setUnknownZoneSettings(ctx, &plan, zone)) {
+		return
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
