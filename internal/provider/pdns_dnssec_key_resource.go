@@ -582,41 +582,23 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 
 	zone := plan.Zone.ValueString()
 
-	// Serialize with the other keys and the records of the zone, like
-	// setFlags and Delete: their check for the last active key then sees
-	// this key, and the rectify does not run alongside another write to the
-	// zone (gpgsql fails concurrent writes of a zone with deadlocks).
+	// Serialize with the other keys and the records of the zone (see
+	// patchRecords), like setFlags and Delete: their check for the last
+	// active key then sees this key, and the rectify does not run alongside
+	// another write to the zone (gpgsql fails concurrent writes of a zone
+	// with deadlocks).
 	unlock := r.providerData.lockZone(zone)
 	defer unlock()
 
 	var created pdns_client.CryptoKey
+	var ok bool
 	if privateKey.IsNull() {
-		// ValidateConfig only checks this when privatekey_wo is known at
-		// plan time; without an algorithm, PowerDNS would generate a KSK
-		// with its default algorithm.
-		if plan.Algorithm.IsNull() || plan.Algorithm.IsUnknown() {
-			resp.Diagnostics.AddError("Missing key arguments",
-				"Set either `algorithm`, to let PowerDNS generate the key, or `privatekey_wo` and `privatekey_wo_version`, "+
-					"to import a private key.")
-			return
-		}
-		// The algorithm is always sent: PowerDNS has no default for a ZSK.
-		var err error
-		created, err = r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
-			KeyType:   plan.KeyType.ValueString(),
-			Active:    plan.Active.ValueBool(),
-			Published: plan.Published.ValueBool(),
-			Algorithm: plan.Algorithm.ValueString(),
-			Bits:      int(plan.Bits.ValueInt64()),
-		})
-		if handleClientError(&resp.Diagnostics, err) {
-			return
-		}
+		created, ok = r.generateKey(ctx, &resp.Diagnostics, plan)
 	} else {
-		var ok bool
-		if created, ok = r.importKey(ctx, &resp.Diagnostics, plan, privateKey); !ok {
-			return
-		}
+		created, ok = r.importKey(ctx, &resp.Diagnostics, plan, privateKey)
+	}
+	if !ok {
+		return
 	}
 
 	plan.setFromServer(zone, created)
@@ -625,12 +607,52 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 	r.rectify(ctx, &resp.Diagnostics, zone)
 }
 
+// generateKey lets PowerDNS generate a new key of the zone, under the zone
+// lock. Like importKey, it creates the key inactive and unpublished and only
+// then sets active and published as planned (setPlannedFlags): if the
+// request fails after PowerDNS created the key, e.g. by a timeout or a
+// cancelled apply, the key it left behind neither signs the zone nor is
+// published (as DNSKEY, nor as CDS with publish_cds), and
+// removeUnconfirmedKey deletes it. It returns false if the key was not
+// created.
+func (r *DNSSECKeyResource) generateKey(ctx context.Context, diags *diag.Diagnostics, plan DNSSECKeyResourceModel) (pdns_client.CryptoKey, bool) {
+	// ValidateConfig only checks this when privatekey_wo is known at plan
+	// time; without an algorithm, PowerDNS would generate a KSK with its
+	// default algorithm.
+	if plan.Algorithm.IsNull() || plan.Algorithm.IsUnknown() {
+		diags.AddError("Missing key arguments",
+			"Set either `algorithm`, to let PowerDNS generate the key, or `privatekey_wo` and `privatekey_wo_version`, "+
+				"to import a private key.")
+		return pdns_client.CryptoKey{}, false
+	}
+	zone, flags := plan.Zone.ValueString(), dnssecKeyFlags(plan.KeyType.ValueString())
+	bits := int(plan.Bits.ValueInt64())
+
+	// The algorithm is always sent: PowerDNS has no default for a ZSK.
+	created, ok := r.createInactiveKey(ctx, diags, zone, pdns_client.CryptoKeyCreate{
+		KeyType:   plan.KeyType.ValueString(),
+		Algorithm: plan.Algorithm.ValueString(),
+		Bits:      bits,
+	}, func(err error) error { return err }, unconfirmedKey{
+		operation:   "Generating the key",
+		summary:     "Incomplete key generation removed",
+		description: fmt.Sprintf("with flags %d and the algorithm %s", flags, plan.Algorithm.ValueString()),
+		match: func(k pdns_client.CryptoKey) (bool, bool) {
+			return k.Flags == flags && sameDNSSECAlgorithm(k.Algorithm, plan.Algorithm.ValueString()) && (bits == 0 || k.Bits == bits), true
+		},
+	})
+	if !ok {
+		return pdns_client.CryptoKey{}, false
+	}
+	return r.setPlannedFlags(ctx, diags, plan, created)
+}
+
 // importKey imports privateKey (privatekey_wo) as a new key of the zone,
 // under the zone lock. It creates the key inactive and unpublished, checks
 // that PowerDNS stored the public key of privateKey, and only then sets
 // active and published as planned, so that a key PowerDNS mangled is never
 // used. A key that fails the check is deleted again, as is one PowerDNS
-// created before the request failed (removeUnconfirmedImport). It returns
+// created before the request failed (removeUnconfirmedKey). It returns
 // false if the import failed; nothing is then left behind, unless a deletion
 // failed too or the key is an Ed448 key, which the diagnostics report.
 //
@@ -638,7 +660,6 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 // built inline (see pdns_client.CryptoKeyCreate) and errors are passed
 // through redactPrivateKey.
 func (r *DNSSECKeyResource) importKey(ctx context.Context, diags *diag.Diagnostics, plan DNSSECKeyResourceModel, privateKey types.String) (pdns_client.CryptoKey, bool) {
-	client := r.providerData.pdnsClient
 	zone, flags := plan.Zone.ValueString(), dnssecKeyFlags(plan.KeyType.ValueString())
 
 	if privateKey.IsUnknown() {
@@ -660,46 +681,80 @@ func (r *DNSSECKeyResource) importKey(ctx context.Context, diags *diag.Diagnosti
 		return pdns_client.CryptoKey{}, false
 	}
 
-	// The keys before the import tell a key it left behind apart from the
-	// others, see removeUnconfirmedImport.
-	before, err := client.ListCryptoKeys(ctx, zone)
-	if handleClientError(diags, err) {
-		return pdns_client.CryptoKey{}, false
-	}
-
 	// PowerDNS rejects algorithm and bits together with a private key.
-	created, err := client.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
+	created, ok := r.createInactiveKey(ctx, diags, zone, pdns_client.CryptoKeyCreate{
 		KeyType:    plan.KeyType.ValueString(),
-		Active:     false,
-		Published:  false,
 		PrivateKey: privateKey.ValueString(),
+	}, func(err error) error { return redactPrivateKey(err, privateKey.ValueString()) }, unconfirmedKey{
+		operation:   "The import",
+		summary:     "Incomplete import removed",
+		description: "with the DNSKEY of `privatekey_wo`",
+		// The public key of an Ed448 key cannot be derived, so a key
+		// that could be the one left behind is only reported.
+		match: func(k pdns_client.CryptoKey) (bool, bool) {
+			return key.checkDNSKey(flags, k.DNSKey) == nil, key.canVerify()
+		},
 	})
-	if handleClientError(diags, redactPrivateKey(err, privateKey.ValueString())) {
-		if !isNotFound(err) && !errors.As(err, new(*pdns_client.PDNSUnauthorizedError)) {
-			r.removeUnconfirmedImport(ctx, diags, zone, flags, key, before)
-		}
+	if !ok {
 		return pdns_client.CryptoKey{}, false
 	}
 
 	if err := key.checkDNSKey(flags, created.DNSKey); err != nil {
-		r.deleteImportedKey(ctx, diags, zone, created.ID, "Private key not imported",
+		r.deleteNewKey(ctx, diags, zone, created.ID, "Private key not imported",
 			fmt.Sprintf("PowerDNS accepted `privatekey_wo`, but the DNSKEY it stored for it is not the public key of the "+
 				"private key (%s); PowerDNS does not reject every malformed key. Check that `privatekey_wo` is a complete key "+
 				"of the algorithm in its `Algorithm:` line.", err))
 		return pdns_client.CryptoKey{}, false
 	}
+	return r.setPlannedFlags(ctx, diags, plan, created)
+}
+
+// createInactiveKey creates a key with request, inactive and unpublished
+// whatever request says, and returns it. If the request fails in a way
+// that can hide that PowerDNS created the key, the key is looked for and
+// removed (removeUnconfirmedKey). redact is applied to request errors before
+// they are reported. It returns false if the key was not created.
+func (r *DNSSECKeyResource) createInactiveKey(ctx context.Context, diags *diag.Diagnostics, zone string, request pdns_client.CryptoKeyCreate,
+	redact func(error) error, pending unconfirmedKey,
+) (pdns_client.CryptoKey, bool) {
+	client := r.providerData.pdnsClient
+
+	// The keys before the request tell a key it left behind apart from the
+	// others, see removeUnconfirmedKey.
+	before, err := client.ListCryptoKeys(ctx, zone)
+	if handleClientError(diags, err) {
+		return pdns_client.CryptoKey{}, false
+	}
+
+	request.Active, request.Published = false, false
+	created, err := client.CreateCryptoKey(ctx, zone, request)
+	if handleClientError(diags, redact(err)) {
+		if !isNotFound(err) && !errors.As(err, new(*pdns_client.PDNSUnauthorizedError)) {
+			r.removeUnconfirmedKey(ctx, diags, zone, before, pending)
+		}
+		return pdns_client.CryptoKey{}, false
+	}
+	return created, true
+}
+
+// setPlannedFlags sets active and published of a key created by
+// createInactiveKey as planned and returns the key as PowerDNS then lists
+// it. If that fails, the key is deleted again. It returns false then.
+func (r *DNSSECKeyResource) setPlannedFlags(ctx context.Context, diags *diag.Diagnostics, plan DNSSECKeyResourceModel, created pdns_client.CryptoKey) (pdns_client.CryptoKey, bool) {
+	client := r.providerData.pdnsClient
+	zone := plan.Zone.ValueString()
 
 	if !plan.Active.ValueBool() && !plan.Published.ValueBool() {
 		return created, true
 	}
 	if err := client.UpdateCryptoKey(ctx, zone, created.ID, plan.Active.ValueBool(), plan.Published.ValueBool()); err != nil {
-		r.deleteImportedKey(ctx, diags, zone, created.ID, "DNSSEC key not activated",
-			fmt.Sprintf("The private key was imported, but setting `active` and `published` failed: %s", err))
+		r.deleteNewKey(ctx, diags, zone, created.ID, "DNSSEC key not activated",
+			fmt.Sprintf("The key was created, but setting `active` and `published` failed: %s", err))
 		return pdns_client.CryptoKey{}, false
 	}
 	keys, err := client.ListCryptoKeys(ctx, zone)
 	if handleClientError(diags, err) {
-		r.deleteImportedKey(ctx, diags, zone, created.ID, "", "")
+		r.deleteNewKey(ctx, diags, zone, created.ID, "", "")
 		return pdns_client.CryptoKey{}, false
 	}
 	updated, ok := findCryptoKey(keys, created.ID)
@@ -710,11 +765,11 @@ func (r *DNSSECKeyResource) importKey(ctx context.Context, diags *diag.Diagnosti
 	return updated, true
 }
 
-// deleteImportedKey deletes a key that importKey created but cannot hand
-// over, and reports why with summary and detail (none if summary is empty).
-// The deletion is best effort: if it fails, the error says so, so that the
-// key can be removed by hand. It also runs when the apply was cancelled.
-func (r *DNSSECKeyResource) deleteImportedKey(ctx context.Context, diags *diag.Diagnostics, zone string, keyID int, summary, detail string) {
+// deleteNewKey deletes a key that Create created but cannot hand over, and
+// reports why with summary and detail (none if summary is empty). The
+// deletion is best effort: if it fails, the error says so, so that the key
+// can be removed by hand. It also runs when the apply was cancelled.
+func (r *DNSSECKeyResource) deleteNewKey(ctx context.Context, diags *diag.Diagnostics, zone string, keyID int, summary, detail string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	err := r.providerData.pdnsClient.DeleteCryptoKey(ctx, zone, keyID)
@@ -733,17 +788,30 @@ func (r *DNSSECKeyResource) deleteImportedKey(ctx context.Context, diags *diag.D
 	r.rectify(ctx, diags, zone)
 }
 
-// removeUnconfirmedImport runs after the POST of an import failed. A
+// unconfirmedKey describes the key a failed create request may have left
+// behind, for removeUnconfirmedKey.
+type unconfirmedKey struct {
+	// operation, summary and description word the diagnostics, e.g. "The
+	// import", "Incomplete import removed" and "with the DNSKEY of
+	// `privatekey_wo`".
+	operation, summary, description string
+	// match reports whether a new inactive and unpublished key is the one
+	// the request was for, and whether that can be told at all.
+	match func(k pdns_client.CryptoKey) (is, sure bool)
+}
+
+// removeUnconfirmedKey runs after a create request (POST) failed. A
 // failure after PowerDNS received the request, such as a timeout, a lost
 // connection, a cancelled apply or a proxy error, can hide that PowerDNS
-// created the key. Such a key is inactive and unpublished, and Terraform does
-// not know it. It is found by the keys of the zone: a key that was not there
-// before the import (before), is inactive and unpublished and has the public
-// key derived from privatekey_wo. That is only the key of this import (or the
-// same key, imported at the same moment by someone else, which is just as
-// unused), so it is deleted. The public key of an Ed448 key cannot be
-// derived; a key that could be one left behind is only reported.
-func (r *DNSSECKeyResource) removeUnconfirmedImport(ctx context.Context, diags *diag.Diagnostics, zone string, flags int, key iscKey, before []pdns_client.CryptoKey) {
+// created the key. Such a key is inactive and unpublished (see
+// createInactiveKey), and Terraform does not know it. It is found by the
+// keys of the zone: a key that was not there before the request (before), is
+// inactive and unpublished and matches the request (pending.match). With
+// the zone lock held, that is only the key of this request, or one created
+// at the same moment outside Terraform that is just as unused, so it is
+// deleted. A key that may match, but cannot be told apart (an imported
+// Ed448 key), is only reported.
+func (r *DNSSECKeyResource) removeUnconfirmedKey(ctx context.Context, diags *diag.Diagnostics, zone string, before []pdns_client.CryptoKey, pending unconfirmedKey) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	client := r.providerData.pdnsClient
@@ -751,9 +819,9 @@ func (r *DNSSECKeyResource) removeUnconfirmedImport(ctx context.Context, diags *
 	keys, err := client.ListCryptoKeys(ctx, zone)
 	if err != nil {
 		diags.AddWarning("DNSSEC key possibly left behind",
-			fmt.Sprintf("The import may have failed after PowerDNS created the key, and listing the keys of zone %q to "+
-				"check failed (%s). If the zone has an inactive and unpublished key with the DNSKEY of `privatekey_wo` that "+
-				"Terraform does not manage, delete it, e.g. with `pdnsutil zone remove-key`.", zone, err))
+			fmt.Sprintf("%s may have failed after PowerDNS created the key, and listing the keys of zone %q to "+
+				"check failed (%s). If the zone has an inactive and unpublished key %s that "+
+				"Terraform does not manage, delete it, e.g. with `pdnsutil zone remove-key`.", pending.operation, zone, err, pending.description))
 		return
 	}
 	deleted := false
@@ -764,30 +832,29 @@ func (r *DNSSECKeyResource) removeUnconfirmedImport(ctx context.Context, diags *
 			k.Active || k.Published {
 			continue
 		}
-		if !key.canVerify() {
-			if key.checkDNSKey(flags, k.DNSKey) == nil {
-				diags.AddWarning("DNSSEC key possibly left behind",
-					fmt.Sprintf("The new key %d of zone %q is inactive and unpublished, and could be the one this import "+
-						"created before it failed. The public key of an Ed448 key cannot be compared, so it was not deleted; "+
-						"if it is not used, delete it, e.g. with `pdnsutil zone remove-key %s %d`.", k.ID, zone, zone, k.ID))
-			}
+		is, sure := pending.match(k)
+		if !is {
 			continue
 		}
-		if key.checkDNSKey(flags, k.DNSKey) != nil {
+		if !sure {
+			diags.AddWarning("DNSSEC key possibly left behind",
+				fmt.Sprintf("The new key %d of zone %q is inactive and unpublished, and could be the one this request "+
+					"created before it failed. The public key of an Ed448 key cannot be compared, so it was not deleted; "+
+					"if it is not used, delete it, e.g. with `pdnsutil zone remove-key %s %d`.", k.ID, zone, zone, k.ID))
 			continue
 		}
 		err := client.DeleteCryptoKey(ctx, zone, k.ID)
 		switch {
 		case err == nil || isNotFound(err):
 			deleted = true
-			diags.AddWarning("Incomplete import removed",
-				fmt.Sprintf("PowerDNS had created the key %d of zone %q for `privatekey_wo` before the import failed; it "+
-					"was deleted again.", k.ID, zone))
+			diags.AddWarning(pending.summary,
+				fmt.Sprintf("PowerDNS had created the key %d of zone %q %s before the request failed; it "+
+					"was deleted again.", k.ID, zone, pending.description))
 		default:
 			diags.AddWarning("DNSSEC key left behind",
-				fmt.Sprintf("PowerDNS had created the key %d of zone %q for `privatekey_wo` before the import failed, and "+
+				fmt.Sprintf("PowerDNS had created the key %d of zone %q %s before the request failed, and "+
 					"deleting it failed (%s); delete it by hand, e.g. with `pdnsutil zone remove-key %s %d`.",
-					k.ID, zone, err, zone, k.ID))
+					k.ID, zone, pending.description, err, zone, k.ID))
 		}
 	}
 	if deleted {

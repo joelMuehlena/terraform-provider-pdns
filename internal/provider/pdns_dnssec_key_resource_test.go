@@ -1,13 +1,16 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -874,4 +878,146 @@ func hasWarning(diags diag.Diagnostics, summary string) bool {
 
 func hasError(diags diag.Diagnostics, summary string) bool {
 	return slices.ContainsFunc(diags.Errors(), func(d diag.Diagnostic) bool { return d.Summary() == summary })
+}
+
+// recordingTransport records the method, path and body of every request
+// and calls beforePost, if set, before it sends a cryptokey POST.
+type recordingTransport struct {
+	next       http.RoundTripper
+	mu         *sync.Mutex
+	requests   *[]string
+	beforePost func()
+}
+
+func (rt recordingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body []byte
+	if r.Body != nil {
+		body, _ = io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	rt.mu.Lock()
+	*rt.requests = append(*rt.requests, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(body)))
+	rt.mu.Unlock()
+	if rt.beforePost != nil && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cryptokeys") {
+		rt.beforePost()
+	}
+	return rt.next.RoundTrip(r)
+}
+
+// generatePlan is the plan of a new generated key.
+func generatePlan(keyType, algorithm string, active, published bool) DNSSECKeyResourceModel {
+	return DNSSECKeyResourceModel{
+		Zone: types.StringValue("example.com."), KeyType: types.StringValue(keyType), Algorithm: types.StringValue(algorithm),
+		Bits: types.Int64Null(), Active: types.BoolValue(active), Published: types.BoolValue(published),
+		ID: types.StringUnknown(), KeyID: types.Int64Unknown(), Flags: types.Int64Unknown(), DNSKey: types.StringUnknown(),
+		ServerKeyType: types.StringUnknown(), DS: types.ListUnknown(types.StringType), CDS: types.ListUnknown(types.StringType),
+		PrivateKeyWO: types.StringNull(), PrivateKeyWOVersion: types.Int64Null(),
+	}
+}
+
+// A generated key is created inactive and unpublished and only then gets
+// the planned active and published, so that a key PowerDNS created for a
+// POST that failed is never used. Such a key is found and deleted; other
+// new keys are left alone.
+func TestDNSSECKeyGenerateUnconfirmedCreate(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		cancel, reject, lose bool
+		// before creates keys before the resource does, foreign while its
+		// POST is on the way.
+		before, foreign []pdns_client.CryptoKeyCreate
+		wantWarn        string
+		wantKeys        []string
+	}{
+		"success":         {wantKeys: []string{"257/13/256 active=true published=true"}},
+		"response lost":   {lose: true, wantWarn: "Incomplete key generation removed"},
+		"apply cancelled": {lose: true, cancel: true, wantWarn: "Incomplete key generation removed"},
+		"older key left alone": {
+			lose:     true,
+			before:   []pdns_client.CryptoKeyCreate{{KeyType: "csk", Algorithm: "ecdsa256"}},
+			wantWarn: "Incomplete key generation removed",
+			wantKeys: []string{"257/13/256 active=false published=false"},
+		},
+		"other new keys left alone": {
+			lose: true,
+			foreign: []pdns_client.CryptoKeyCreate{
+				{KeyType: "zsk", Algorithm: "ecdsa256"},
+				{KeyType: "csk", Algorithm: "ed25519"},
+				{KeyType: "csk", Algorithm: "ecdsa256", Published: true},
+			},
+			wantWarn: "Incomplete key generation removed",
+			wantKeys: []string{"256/13/256 active=false published=false", "257/15/256 active=false published=false", "257/13/256 active=false published=true"},
+		},
+		"rejected": {reject: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakePDNS(t)
+			fake.addZone("example.com.")
+			r, providerData := newTestDNSSECKeyResource(fake)
+			for _, k := range tt.before {
+				mustCreateCryptoKey(t, providerData.pdnsClient, "example.com.", k)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var mu sync.Mutex
+			var requests []string
+			var transport http.RoundTripper = recordingTransport{next: fake.client.Transport, mu: &mu, requests: &requests, beforePost: func() {
+				for _, k := range tt.foreign {
+					mustCreateCryptoKey(t, pdns_client.NewPDNSClient(fake.client, fake.srv.URL, "localhost", fakeAPIKey), "example.com.", k)
+				}
+			}}
+			if tt.lose {
+				lost := lostResponseTransport{next: transport}
+				if tt.cancel {
+					lost.cancel = cancel
+				}
+				transport = lost
+			}
+			if tt.reject {
+				fake.reject = func(r *http.Request) bool { return r.Method == http.MethodPost }
+			}
+			providerData.pdnsClient = pdns_client.NewPDNSClient(&http.Client{Transport: transport}, fake.srv.URL, "localhost", fakeAPIKey)
+
+			plan := generatePlan("csk", "ecdsa256", true, true)
+			schema := dnssecKeySchema(t, r)
+			resp := resource.CreateResponse{State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(ctx), nil)}}
+			r.Create(ctx, resource.CreateRequest{Plan: planOf(t, r, plan), Config: configOf(t, r, plan)}, &resp)
+
+			if resp.Diagnostics.HasError() != (name != "success") {
+				t.Fatalf("diags = %v", resp.Diagnostics)
+			}
+			if tt.wantWarn == "" && len(resp.Diagnostics.Warnings()) != 0 || tt.wantWarn != "" && !hasWarning(resp.Diagnostics, tt.wantWarn) {
+				t.Errorf("diags = %v, want warning %q", resp.Diagnostics, tt.wantWarn)
+			}
+			var got []string
+			for _, k := range fakeCryptoKeys(t, fake, "example.com.") {
+				got = append(got, fmt.Sprintf("%d/%d/%d active=%t published=%t", k.flags, k.algorithm, k.bits, k.active, k.published))
+			}
+			if !slices.Equal(got, tt.wantKeys) {
+				t.Errorf("keys = %q, want %q", got, tt.wantKeys)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			checkGenerateRequests(t, requests, name == "success")
+		})
+	}
+}
+
+// checkGenerateRequests asserts that the key was created inactive and
+// unpublished and, if created, then activated and published.
+func checkGenerateRequests(t *testing.T, requests []string, created bool) {
+	t.Helper()
+	post := slices.IndexFunc(requests, func(r string) bool { return strings.HasPrefix(r, "POST ") })
+	if post < 0 || !strings.Contains(requests[post], `"active":false`) || !strings.Contains(requests[post], `"published":false`) {
+		t.Errorf("POST not inactive and unpublished: %q", requests)
+		return
+	}
+	if created && !slices.ContainsFunc(requests[post:], func(r string) bool {
+		return strings.HasPrefix(r, "PUT ") && strings.Contains(r, "/cryptokeys/") && strings.Contains(r, `"active":true`) && strings.Contains(r, `"published":true`)
+	}) {
+		t.Errorf("no PUT of the planned flags: %q", requests)
+	}
 }
