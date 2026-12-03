@@ -2,14 +2,18 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -451,6 +455,108 @@ func TestDNSSECKeyResourceImportPlanWarnings(t *testing.T) {
 			}
 			if name == "other key, new version" && !strings.Contains(resp.Diagnostics[0].Detail(), "The change of privatekey_wo_version replaces") {
 				t.Errorf("detail = %s", resp.Diagnostics[0].Detail())
+			}
+		})
+	}
+}
+
+// lostResponseTransport sends every request, but for a cryptokey POST it
+// drops the answer and fails, as a timeout or a lost connection after
+// PowerDNS created the key would. With cancel set, it also cancels the
+// request's context, as an interrupted apply would.
+type lostResponseTransport struct {
+	next   http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (l lostResponseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.next.RoundTrip(r)
+	if err != nil || r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/cryptokeys") {
+		return resp, err
+	}
+	_ = resp.Body.Close()
+	if l.cancel != nil {
+		l.cancel()
+		return nil, context.Canceled
+	}
+	return nil, errors.New("connection reset by peer")
+}
+
+// A POST that fails after PowerDNS created the key leaves no key behind:
+// the key it created is found by its DNSKEY and deleted, and a key that was
+// there before is left alone. An Ed448 key, whose public key the provider
+// cannot derive, is only reported.
+func TestDNSSECKeyImportUnconfirmedCreate(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		algorithm  int
+		cancel     bool
+		preexists  bool
+		reject     bool
+		wantWarn   string
+		wantRemain int
+	}{
+		"response lost":          {algorithm: 13, wantWarn: "Incomplete import removed"},
+		"rsa response lost":      {algorithm: 8, wantWarn: "Incomplete import removed"},
+		"apply cancelled":        {algorithm: 15, cancel: true, wantWarn: "Incomplete import removed"},
+		"same key already there": {algorithm: 13, preexists: true, wantWarn: "Incomplete import removed", wantRemain: 1},
+		"ed448":                  {algorithm: 16, wantWarn: "DNSSEC key possibly left behind", wantRemain: 1},
+		"rejected":               {algorithm: 13, reject: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakePDNS(t)
+			fake.addZone("example.com.")
+			k := newTestISCKey(t, tt.algorithm)
+			r, providerData := newTestDNSSECKeyResource(fake)
+			if tt.preexists {
+				mustCreateCryptoKey(t, providerData.pdnsClient, "example.com.", pdns_client.CryptoKeyCreate{KeyType: "ksk", PrivateKey: k.text})
+			}
+			before := fakeCryptoKeys(t, fake, "example.com.")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			transport := lostResponseTransport{next: fake.client.Transport}
+			if tt.cancel {
+				transport.cancel = cancel
+			}
+			if tt.reject {
+				fake.reject = func(r *http.Request) bool { return r.Method == http.MethodPost }
+			}
+			providerData.pdnsClient = pdns_client.NewPDNSClient(&http.Client{Transport: transport}, fake.srv.URL, "localhost", fakeAPIKey)
+
+			plan := DNSSECKeyResourceModel{
+				Zone: types.StringValue("example.com."), KeyType: types.StringValue("ksk"), Algorithm: types.StringUnknown(),
+				Bits: types.Int64Unknown(), Active: types.BoolValue(true), Published: types.BoolValue(true),
+				ID: types.StringUnknown(), KeyID: types.Int64Unknown(), Flags: types.Int64Unknown(), DNSKey: types.StringUnknown(),
+				ServerKeyType: types.StringUnknown(), DS: types.ListUnknown(types.StringType), CDS: types.ListUnknown(types.StringType),
+				PrivateKeyWO: types.StringNull(), PrivateKeyWOVersion: types.Int64Value(1),
+			}
+			config := plan
+			config.PrivateKeyWO = types.StringValue(k.text)
+			schema := dnssecKeySchema(t, r)
+			resp := resource.CreateResponse{State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(ctx), nil)}}
+			r.Create(ctx, resource.CreateRequest{Plan: planOf(t, r, plan), Config: configOf(t, r, config)}, &resp)
+
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("no error: %v", resp.Diagnostics)
+			}
+			if tt.wantWarn == "" && len(resp.Diagnostics.Warnings()) != 0 || tt.wantWarn != "" && !hasWarning(resp.Diagnostics, tt.wantWarn) {
+				t.Errorf("diags = %v, want warning %q", resp.Diagnostics, tt.wantWarn)
+			}
+			if err := noLeak("the diagnostics", diagnosticTexts(resp.Diagnostics), []testISCKey{k}); err != nil {
+				t.Error(err)
+			}
+			if !tt.reject && len(fake.privateKeys) != len(before)+1 {
+				t.Fatalf("the POST did not reach the fake: %d imports", len(fake.privateKeys))
+			}
+			keys := fakeCryptoKeys(t, fake, "example.com.")
+			if len(keys) != tt.wantRemain {
+				t.Errorf("%d keys left, want %d", len(keys), tt.wantRemain)
+			}
+			if tt.preexists && (len(keys) != 1 || keys[0].id != before[0].id) {
+				t.Errorf("the key that was there before was deleted: %+v", keys)
 			}
 		})
 	}
