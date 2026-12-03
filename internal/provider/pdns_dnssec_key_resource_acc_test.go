@@ -273,21 +273,19 @@ resource "pdns_dnssec_key" "k" {
 	})
 }
 
-// With pdns_zone, ignore_changes on dnssec keeps the zone from switching
-// DNSSEC off (which would delete all keys) once a key is active; the plans
-// after the apply are empty.
+// With pdns_zone without dnssec, the zone reports dnssec = true once a key
+// is active and leaves the keys alone, also when the zone changes; the
+// plans after the apply are empty.
 func TestAccDNSSECKeyResourceWithZone(t *testing.T) {
 	env := testAccPreCheck(t)
 	zone := env.zoneName(t, "dnssec-zone")
-	config := env.providerConfig() + fmt.Sprintf(`
+	config := func(kind string) string {
+		return env.providerConfig() + fmt.Sprintf(`
 resource "pdns_zone" "z" {
   name        = %q
+  kind        = %q
   nameservers = [{ hostname = "ns1.example.net." }]
   soa         = { rname = "hostmaster" }
-
-  lifecycle {
-    ignore_changes = [dnssec]
-  }
 }
 
 resource "pdns_dnssec_key" "k" {
@@ -296,31 +294,44 @@ resource "pdns_dnssec_key" "k" {
   algorithm = "ecdsa256"
   active    = true
 }
-`, zone)
+`, zone, kind)
+	}
+	key := "257/ECDSAP256SHA256/256 active=true published=true"
 
 	resource.ParallelTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testProviderFactories,
 		CheckDestroy:             env.checkZoneGone(zone),
 		Steps: []resource.TestStep{
 			{
-				Config: config,
+				Config: config("Native"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					env.checkZoneDNSSEC(zone, true),
-					env.checkCryptoKeys(zone, "257/ECDSAP256SHA256/256 active=true published=true"),
+					env.checkCryptoKeys(zone, key),
 				),
 			},
 			{
-				Config: config,
+				Config: config("Native"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					// Refreshed from the server, and left alone.
 					resource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "true"),
-					env.checkCryptoKeys(zone, "257/ECDSAP256SHA256/256 active=true published=true"),
+					env.checkCryptoKeys(zone, key),
+				),
+			},
+			{
+				// A kind change does not send dnssec.
+				Config: config("Master"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					env.checkZoneSettings(zone, "Master", true),
+					env.checkCryptoKeys(zone, key),
 				),
 			},
 		},

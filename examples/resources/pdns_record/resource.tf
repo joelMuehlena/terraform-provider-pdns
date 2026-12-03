@@ -1,8 +1,6 @@
 resource "pdns_zone" "example_com" {
   name = "example.com."
 
-  dnssec = false
-
   nameservers = [
     {
       hostname  = "ns1",

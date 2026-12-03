@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -22,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
@@ -40,6 +42,7 @@ var (
 	_ resource.ResourceWithConfigure   = &ZoneResource{}
 
 	_ resource.ResourceWithValidateConfig = &ZoneResource{}
+	_ resource.ResourceWithModifyPlan     = &ZoneResource{}
 )
 
 func NewZoneResource() resource.Resource {
@@ -58,6 +61,9 @@ type ZoneResourceModel struct {
 	Kind        types.String `tfsdk:"kind"`
 	SOA         types.Object `tfsdk:"soa"`
 	DNSSec      types.Bool   `tfsdk:"dnssec"`
+	Nsec3Param  types.String `tfsdk:"nsec3param"`
+	Nsec3Narrow types.Bool   `tfsdk:"nsec3narrow"`
+	APIRectify  types.Bool   `tfsdk:"api_rectify"`
 	// TTL is the TTL of the SOA, NS and glue rrsets.
 	TTL types.Int64 `tfsdk:"ttl"`
 	// LockDNSUpdate keeps the dnsupdate lock placeholder in the zone.
@@ -192,13 +198,16 @@ func (v distinctIPAddressesValidator) ValidateSet(_ context.Context, req validat
 	}
 }
 
-// TODO: Further DNSSec functionality?
-
 func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages a PowerDNS DNS zone, including its SOA and nameserver (NS) records.\n\n" +
 			"**Dynamic updates:** unless the server runs with `dnsupdate-require-tsig=yes` (PowerDNS 5.0+), a zone without dnsupdate keys " +
-			"accepts unsigned updates from `allow-dnsupdate-from`. Set that option, or `lock_dnsupdate = true` on older servers.",
+			"accepts unsigned updates from `allow-dnsupdate-from`. Set that option, or `lock_dnsupdate = true` on older servers.\n\n" +
+			"**DNSSEC:** sign the zone either with `dnssec = true` (PowerDNS's default keys) or with `pdns_dnssec_key` resources, " +
+			"not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they " +
+			"report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` " +
+			"defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` " +
+			"explicitly to unsign a zone.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The Name of the zone to be created. Must end with a dot",
@@ -217,10 +226,72 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Computed:            true,
 			},
 			"dnssec": schema.BoolAttribute{
-				MarkdownDescription: "Whether or not this zone is DNSSEC signed",
-				Optional:            true,
-				Default:             booldefault.StaticBool(false),
-				Computed:            true,
+				MarkdownDescription: "Whether the zone is DNSSEC signed. PowerDNS reports a zone as signed while it has at least one " +
+					"active key (or is pre-signed). When not set, the provider does not change the zone's DNSSEC state and only reports it: " +
+					"set it to manage the zone's keys through PowerDNS's defaults, leave it unset when the keys are managed with " +
+					"`pdns_dnssec_key` or outside Terraform.\n\n" +
+					"`true`: on a zone without an active key, PowerDNS adds its default keys (`default-ksk-algorithm`, " +
+					"`default-zsk-algorithm`; by default one active ECDSA P-256 key, reported as CSK), also when the zone has " +
+					"inactive keys. On a zone that has an active key, nothing changes.\n\n" +
+					"`false`: PowerDNS **deletes all keys of the zone, irreversibly** (their private keys are lost, also those of " +
+					"keys managed by `pdns_dnssec_key`) and switches it to NSEC. The provider warns at plan time when this deletes keys. " +
+					"If the parent has a DS record for the zone, remove it and wait for its TTL first, or validating resolvers fail " +
+					"to resolve the zone.\n\n" +
+					"Removing `dnssec` from the configuration leaves the zone as it is. Provider versions before DNSSEC key " +
+					"support defaulted it to `false`, which deleted the keys of a zone signed outside Terraform on the next apply.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"nsec3param": schema.StringAttribute{
+				MarkdownDescription: "The NSEC3 parameters of the zone, `\"<algorithm> <flags> <iterations> <salt>\"`, or `\"\"` for NSEC. " +
+					"The algorithm must be `1` (SHA-1), the flags `0` or `1` (opt-out), the salt hex digits or `-` for none. " +
+					"Use `\"1 0 0 -\"`: RFC 9276 recommends no additional iterations and no salt, they add work but no protection " +
+					"against zone walking, validating resolvers may treat zones with many iterations as insecure, and PowerDNS " +
+					"refuses more than its `max-nsec3-iterations` (default 100). The provider warns about iterations or a salt.\n\n" +
+					"NSEC3 needs a signed zone: PowerDNS refuses `nsec3param` for a zone without an active key. Set it together " +
+					"with `dnssec = true` (also when creating the zone), or, with keys managed by `pdns_dnssec_key`, add it once a " +
+					"key of the zone is active (in a later apply: the keys are created after the zone). PowerDNS reports `\"\"` " +
+					"for unsigned zones, and `dnssec = false` (and `dnssec = true` on an unsigned zone without `nsec3param`) " +
+					"switches the zone to NSEC.\n\n" +
+					"Do not switch between NSEC and NSEC3 on zones signed with the algorithms 5, 6 or 7 (RSASHA1, " +
+					"DSA-NSEC3-SHA1, RSASHA1-NSEC3-SHA1): resolvers fail to validate the zone during the switch.\n\n" +
+					"When not set, the provider does not change it and only reports it.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					nsec3ParamValidator{},
+				},
+			},
+			"nsec3narrow": schema.BoolAttribute{
+				MarkdownDescription: "Serve NSEC3 in narrow mode (white lies, computed on the fly, no NSEC3 records in the backend). " +
+					"Only with `nsec3param`, and `true` only with NSEC3 (a non-empty `nsec3param`); it defaults to `false` when " +
+					"`nsec3param` is set.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.Bool{
+					boolvalidator.AlsoRequires(path.MatchRoot("nsec3param")),
+				},
+			},
+			"api_rectify": schema.BoolAttribute{
+				MarkdownDescription: "Whether PowerDNS rectifies the zone (the ordername and auth fields DNSSEC needs) after every " +
+					"change through the API, the zone's `API-RECTIFY` metadata. When not set, the provider does not change it and " +
+					"only reports it: `false` is then also reported when the metadata is not set, in which case the server " +
+					"setting `default-api-rectify` applies, which is `yes` by default. Removing it from the configuration " +
+					"leaves the metadata as it is.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"nameservers": schema.ListNestedAttribute{
 				MarkdownDescription: "The nameservers of the Zone. Each nameserver can only be listed once (hostnames are compared fully qualified and case-insensitively). " +
@@ -376,6 +447,26 @@ func (r *ZoneResource) ValidateConfig(ctx context.Context, req resource.Validate
 	resp.Diagnostics.Append(validateMasters(data)...)
 	resp.Diagnostics.Append(validateNameserverAddresses(data)...)
 	resp.Diagnostics.Append(validateUniqueNameservers(data)...)
+	resp.Diagnostics.Append(validateDNSSECSettings(data)...)
+}
+
+// validateDNSSECSettings rejects NSEC3 settings PowerDNS refuses or ignores:
+// NSEC3 on a zone that is to be unsigned (422 "zone is not DNSSEC secured",
+// after the keys are deleted), and narrow mode without NSEC3, which
+// PowerDNS ignores.
+func validateDNSSECSettings(data ZoneResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	param := data.Nsec3Param
+	nsec3 := !param.IsNull() && !param.IsUnknown() && param.ValueString() != ""
+	if nsec3 && !data.DNSSec.IsUnknown() && !data.DNSSec.IsNull() && !data.DNSSec.ValueBool() {
+		diags.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone",
+			"nsec3param can only be set on a signed zone, not with dnssec = false. Remove nsec3param or set it to \"\" (NSEC).")
+	}
+	if !param.IsNull() && !param.IsUnknown() && param.ValueString() == "" && data.Nsec3Narrow.ValueBool() {
+		diags.AddAttributeError(path.Root("nsec3narrow"), "Narrow mode without NSEC3",
+			"nsec3narrow = true only applies to NSEC3, but nsec3param is \"\" (NSEC). Set nsec3param, or remove nsec3narrow.")
+	}
+	return diags
 }
 
 // validateUniqueNameservers rejects nameservers listed more than once, in
@@ -494,6 +585,105 @@ func validateMasters(data ZoneResourceModel) diag.Diagnostics {
 	return diags
 }
 
+// ModifyPlan plans what PowerDNS does to the NSEC3 settings when DNSSEC is
+// switched (both directions reset the zone to NSEC unless nsec3param is
+// configured, and nsec3narrow follows a configured nsec3param), refuses
+// NSEC3 parameters for a zone that is not signed, and warns when dnssec
+// deletes or adds keys.
+func (r *ZoneResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var config ZoneResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if known(config.Nsec3Param) && config.Nsec3Narrow.IsNull() {
+		// Sent without nsec3narrow, PowerDNS sets it to false.
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3narrow"), false)...)
+	}
+	nsec3 := known(config.Nsec3Param) && config.Nsec3Param.ValueString() != ""
+
+	if req.State.Raw.IsNull() {
+		// A new zone has no keys, so NSEC3 needs dnssec = true.
+		if nsec3 && !config.DNSSec.IsUnknown() && !config.DNSSec.ValueBool() {
+			resp.Diagnostics.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone", nsec3NeedsSignedZone)
+		}
+		return
+	}
+
+	var state ZoneResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	switching := known(config.DNSSec) && known(state.DNSSec) && config.DNSSec.ValueBool() != state.DNSSec.ValueBool()
+	if switching && config.Nsec3Param.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3param"), "")...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3narrow"), false)...)
+	}
+
+	if nsec3OnUnsignedZone(state, config) {
+		resp.Diagnostics.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone",
+			fmt.Sprintf("The zone %s is not signed (dnssec = false). %s", state.Name.ValueString(), nsec3NeedsSignedZone))
+	}
+
+	if switching {
+		r.warnDNSSECSwitch(ctx, state.Name.ValueString(), config.DNSSec.ValueBool(), &resp.Diagnostics)
+	}
+}
+
+// nsec3OnUnsignedZone reports whether an update sends NSEC3 parameters to a
+// zone that stays unsigned, which PowerDNS refuses (see nsec3Error). A zone
+// that is signed by keys activated in the same apply is not signed yet
+// either: Terraform changes the zone before the keys of pdns_dnssec_key.
+func nsec3OnUnsignedZone(state, config ZoneResourceModel) bool {
+	staysUnsigned := known(state.DNSSec) && !state.DNSSec.ValueBool() && !config.DNSSec.IsUnknown() && !config.DNSSec.ValueBool()
+	return staysUnsigned && known(config.Nsec3Param) && config.Nsec3Param.ValueString() != "" &&
+		!sameNSEC3Param(config.Nsec3Param.ValueString(), state.Nsec3Param.ValueString())
+}
+
+// known reports whether a value is neither null nor unknown.
+func known(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
+
+// warnDNSSECSwitch warns about the keys PowerDNS deletes (enable false) or
+// adds (enable true) when the zone's dnssec is switched. It lists the
+// zone's keys for the details; if that fails, the warning is still given.
+func (r *ZoneResource) warnDNSSECSwitch(ctx context.Context, zone string, enable bool, diags *diag.Diagnostics) {
+	var keys []pdns_client.CryptoKey
+	var listErr error
+	if r.providerData == nil {
+		listErr = errors.New("the provider is not configured yet")
+	} else {
+		keys, listErr = r.providerData.pdnsClient.ListCryptoKeys(ctx, zone)
+	}
+	active := lo.CountBy(keys, func(k pdns_client.CryptoKey) bool { return k.Active })
+
+	if !enable {
+		which := "all DNSSEC keys"
+		if listErr == nil {
+			which = fmt.Sprintf("all DNSSEC keys (%d, of which %d active)", len(keys), active)
+		}
+		diags.AddAttributeWarning(path.Root("dnssec"), "dnssec = false deletes all DNSSEC keys",
+			fmt.Sprintf("With dnssec = false, PowerDNS deletes %s of the zone %s irreversibly, including keys managed by pdns_dnssec_key "+
+				"resources, and serves the zone unsigned. Their private keys are lost. If the parent zone has a DS record for "+
+				"one of the keys, validating resolvers fail to resolve the zone until the DS record is removed and its TTL has "+
+				"passed, so remove the DS record first.\n\n"+
+				"To keep the keys, remove dnssec from the configuration: the provider then leaves the zone's DNSSEC state alone.",
+				which, zone))
+		return
+	}
+	if listErr == nil && len(keys) > 0 && active == 0 {
+		diags.AddAttributeWarning(path.Root("dnssec"), "dnssec = true adds a key",
+			fmt.Sprintf("The zone %s has %d DNSSEC keys, but none is active. With dnssec = true, PowerDNS adds its default keys "+
+				"(by default an active ECDSA P-256 key) in addition to them. To sign the zone with the existing keys, activate "+
+				"one (pdns_dnssec_key: active = true) and remove dnssec from the configuration.", zone, len(keys)))
+	}
+}
+
 func (r *ZoneResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	// Prevent panic if the provider has not been configured.
 	if req.ProviderData == nil {
@@ -541,12 +731,19 @@ func (r *ZoneResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics = append(resp.Diagnostics, diags...)
 		return
 	}
+	// PowerDNS creates the zone before it refuses the NSEC3 parameters, and
+	// the zone is then left behind. ModifyPlan reports this already when
+	// dnssec is known at plan time.
+	if newZone.Nsec3Param != "" && !newZone.Dnssec {
+		resp.Diagnostics.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone", nsec3NeedsSignedZone)
+		return
+	}
 
-	serial, err := r.createZone(ctx, newZone, data.LockDNSUpdate.ValueBool())
+	created, err := r.createZone(ctx, newZone, data.LockDNSUpdate.ValueBool())
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
-	data.Serial = types.StringValue(serial)
+	setUnknownZoneSettings(&data, created)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -561,12 +758,12 @@ func isSecondaryKind(kind string) bool {
 // carry (the dnsupdate lock, and the kind and masters of a locked create). If
 // a step after the create request fails, the zone is deleted again: it is not
 // in the state, so it would make the next apply fail with "Zone already
-// exists". This holds for every create path. It returns the serial of the
-// new zone on the server.
+// exists". This holds for every create path. It returns the new zone as the
+// server reports it (without rrsets), for its serial and DNSSEC settings.
 //
 // Zones of a secondary kind, and all zones without lock, are created with
 // their kind directly. Other zones with lock are created by createLocked.
-func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone, lock bool) (string, error) {
+func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone, lock bool) (pdns_client.PDNSZone, error) {
 	viaSlave := lock && !isSecondaryKind(zone.Kind)
 	request := zone
 	if viaSlave {
@@ -574,7 +771,7 @@ func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone
 	}
 
 	if _, err := r.providerData.pdnsClient.CreateZone(ctx, request); err != nil {
-		return "", err
+		return pdns_client.PDNSZone{}, err
 	}
 
 	var err error
@@ -584,29 +781,39 @@ func (r *ZoneResource) createZone(ctx context.Context, zone pdns_client.PDNSZone
 	case lock:
 		err = r.providerData.setDNSUpdateLock(ctx, zone.Name, true)
 	}
-	var serial string
+	var created pdns_client.PDNSZone
 	if err == nil {
-		serial, err = r.zoneSerial(ctx, zone.Name)
+		created, err = r.providerData.pdnsClient.GetZone(ctx, zone.Name, false, "")
 	}
 	if err != nil {
 		if delErr := r.providerData.pdnsClient.DeleteZone(ctx, zone.Name); delErr != nil {
-			return "", fmt.Errorf("%w (removing the partially created zone also failed: %v)", err, delErr)
+			return pdns_client.PDNSZone{}, fmt.Errorf("%w (removing the partially created zone also failed: %v)", err, delErr)
 		}
-		return "", err
+		return pdns_client.PDNSZone{}, err
 	}
-	return serial, nil
+	return created, nil
 }
 
-// zoneSerial returns the serial of a zone on the server, as Read stores it.
-// PowerDNS sets its own serial when the SOA record is not given
-// (create_record = false) and changes it on writes (SOA-EDIT-API), so the
-// serial the provider wrote is not necessarily the one the zone has.
-func (r *ZoneResource) zoneSerial(ctx context.Context, name string) (string, error) {
-	zone, err := r.providerData.pdnsClient.GetZone(ctx, name, false, "")
-	if err != nil {
-		return "", err
+// setUnknownZoneSettings sets the computed attributes that are unknown in
+// the plan from the zone as the server reports it after a write: the serial
+// is computed by PowerDNS (it sets its own when the SOA record is not given,
+// create_record = false, and changes it on writes, SOA-EDIT-API), and the
+// DNSSEC settings that are not configured are whatever the zone has.
+// Known values stay as planned, as Terraform requires.
+func setUnknownZoneSettings(data *ZoneResourceModel, zone pdns_client.PDNSZone) {
+	data.Serial = types.StringValue(strconv.FormatInt(zone.Serial, 10))
+	if data.DNSSec.IsUnknown() {
+		data.DNSSec = types.BoolValue(zone.Dnssec)
 	}
-	return strconv.FormatInt(zone.Serial, 10), nil
+	if data.Nsec3Param.IsUnknown() {
+		data.Nsec3Param = types.StringValue(zone.Nsec3Param)
+	}
+	if data.Nsec3Narrow.IsUnknown() {
+		data.Nsec3Narrow = types.BoolValue(zone.Nsec3Narrow)
+	}
+	if data.APIRectify.IsUnknown() {
+		data.APIRectify = types.BoolValue(zone.APIRectify != nil && *zone.APIRectify)
+	}
 }
 
 // createLocked finishes the create of a zone that never accepts unlocked
@@ -615,10 +822,11 @@ func (r *ZoneResource) zoneSerial(ctx context.Context, name string) (string, err
 // forwarded to its primaries, of which there are none, and fail); it is then
 // locked, and only then switched to its real kind. Records, TTLs and the
 // serial are the same as when creating the zone with its kind directly.
-// DNSSEC is enabled in the create request already: PowerDNS signs a Slave zone
-// just like any other, and enabling it only with the kind switch fails for
-// zones without a SOA record (create_record = false) because rectifying them
-// fails, while sending the unchanged dnssec = true with the switch is a no-op.
+// The DNSSEC settings (dnssec, nsec3param, nsec3narrow, api_rectify) are in
+// the create request already: PowerDNS signs a Slave zone just like any
+// other, and enabling DNSSEC only with the kind switch fails for zones
+// without a SOA record (create_record = false) because rectifying them
+// fails. The switch only sends the kind, so it never changes the keys.
 // The temporary Slave has no primaries, so it neither transfers the zone nor
 // forwards updates; any configured masters are only set after the switch.
 // (masters are only valid for Slave and Consumer zones, which are created
@@ -630,7 +838,7 @@ func (r *ZoneResource) createLocked(ctx context.Context, zone pdns_client.PDNSZo
 	if err := r.providerData.setDNSUpdateLock(ctx, zone.Name, true); err != nil {
 		return err
 	}
-	if err := client.UpdateZoneSettings(ctx, zone.Name, zone.Kind, zone.Dnssec); err != nil {
+	if err := client.UpdateZoneSettings(ctx, zone.Name, pdns_client.ZoneSettings{Kind: zone.Kind}); err != nil {
 		return err
 	}
 	if len(zone.Masters) > 0 {
@@ -696,11 +904,20 @@ func createZoneFromData(ctx context.Context, data ZoneResourceModel) (pdns_clien
 		}
 	}
 
+	// Unset DNSSEC settings are unknown in the plan and not sent. dnssec =
+	// false needs no request either: a new zone has no keys.
 	newZone := pdns_client.PDNSZone{
 		Name:   name,
 		Kind:   data.Kind.ValueString(),
 		Dnssec: data.DNSSec.ValueBool(),
 		Rrsets: records,
+	}
+	if param := data.Nsec3Param.ValueString(); param != "" {
+		newZone.Nsec3Param = param
+		newZone.Nsec3Narrow = data.Nsec3Narrow.ValueBool()
+	}
+	if !data.APIRectify.IsNull() && !data.APIRectify.IsUnknown() {
+		newZone.APIRectify = new(data.APIRectify.ValueBool())
 	}
 	if diags := data.Masters.ElementsAs(ctx, &newZone.Masters, false); diags.HasError() {
 		return pdns_client.PDNSZone{}, "", append(zoneDiags, diags...)
@@ -733,6 +950,11 @@ func (r *ZoneResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	}
 
 	data.DNSSec = types.BoolValue(zone.Dnssec)
+	// PowerDNS reports "" and false for unsigned zones, whatever their
+	// metadata holds.
+	data.Nsec3Param = nsec3ParamValue(zone.Nsec3Param, data.Nsec3Param)
+	data.Nsec3Narrow = types.BoolValue(zone.Nsec3Narrow)
+	data.APIRectify = types.BoolValue(zone.APIRectify != nil && *zone.APIRectify)
 	data.Kind = types.StringValue(zone.Kind)
 	data.Name = zoneNameValue(zone.Name, data.Name)
 	data.Serial = types.StringValue(fmt.Sprintf("%d", zone.Serial))
@@ -763,11 +985,12 @@ func (r *ZoneResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 }
 
 func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state ZoneResourceModel
+	var plan, state, config ZoneResourceModel
 
 	// Read Terraform plan data into the model
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -837,25 +1060,27 @@ func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		}
 	}
 
-	if handleClientError(&resp.Diagnostics, r.updateSettings(ctx, plan, state)) {
+	if handleClientError(&resp.Diagnostics, r.updateSettings(ctx, plan, state, config)) {
 		return
 	}
 
-	// The serial is computed and therefore unknown in the plan.
-	serial, err := r.zoneSerial(ctx, plan.Name.ValueString())
+	// The serial is computed and therefore unknown in the plan, as are the
+	// DNSSEC settings of state written before they existed.
+	zone, err := r.providerData.pdnsClient.GetZone(ctx, plan.Name.ValueString(), false, "")
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
-	plan.Serial = types.StringValue(serial)
+	setUnknownZoneSettings(&plan, zone)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// updateSettings applies changes of the zone settings: masters, kind, DNSSEC
-// and the dnsupdate lock. A lock that is added is set before, and a lock that
-// is removed after the other changes, so a zone that switches from a
-// secondary kind to one applying updates never does so unlocked.
-func (r *ZoneResource) updateSettings(ctx context.Context, plan, state ZoneResourceModel) error {
+// updateSettings applies changes of the zone settings: masters, kind, the
+// DNSSEC settings (see zoneSettingsChanges) and the dnsupdate lock. A lock
+// that is added is set before, and a lock that is removed after the other
+// changes, so a zone that switches from a secondary kind to one applying
+// updates never does so unlocked.
+func (r *ZoneResource) updateSettings(ctx context.Context, plan, state, config ZoneResourceModel) error {
 	client := r.providerData.pdnsClient
 	name := plan.Name.ValueString()
 	lockChanged := !state.LockDNSUpdate.Equal(plan.LockDNSUpdate)
@@ -881,9 +1106,9 @@ func (r *ZoneResource) updateSettings(ctx context.Context, plan, state ZoneResou
 		}
 	}
 
-	if !state.DNSSec.Equal(plan.DNSSec) || !state.Kind.Equal(plan.Kind) {
-		if err := client.UpdateZoneSettings(ctx, name, plan.Kind.ValueString(), plan.DNSSec.ValueBool()); err != nil {
-			return err
+	if settings := zoneSettingsChanges(plan, state, config); !settings.IsZero() {
+		if err := client.UpdateZoneSettings(ctx, name, settings); err != nil {
+			return nsec3Error(err, settings)
 		}
 	}
 
@@ -891,6 +1116,53 @@ func (r *ZoneResource) updateSettings(ctx context.Context, plan, state ZoneResou
 		return r.providerData.setDNSUpdateLock(ctx, name, false)
 	}
 	return nil
+}
+
+// zoneSettingsChanges returns the zone settings an update sends: the kind
+// if it changed, and each DNSSEC setting only if it is configured and
+// differs from the state. An unset setting is never sent, so a refreshed
+// (or stale) dnssec is never written back: dnssec = false deletes all keys,
+// dnssec = true adds default keys to a zone without an active key.
+//
+// nsec3param is also sent, if configured, with dnssec = true (which resets
+// a zone that was unsigned to NSEC otherwise) and when only nsec3narrow
+// changed (PowerDNS only reads nsec3narrow along with nsec3param).
+func zoneSettingsChanges(plan, state, config ZoneResourceModel) pdns_client.ZoneSettings {
+	var settings pdns_client.ZoneSettings
+	if !state.Kind.Equal(plan.Kind) {
+		settings.Kind = plan.Kind.ValueString()
+	}
+	if known(config.DNSSec) && !plan.DNSSec.Equal(state.DNSSec) {
+		settings.Dnssec = new(plan.DNSSec.ValueBool())
+	}
+	enabling := settings.Dnssec != nil && *settings.Dnssec
+	if known(config.Nsec3Param) && (enabling || !plan.Nsec3Narrow.Equal(state.Nsec3Narrow) ||
+		state.Nsec3Param.IsNull() || !sameNSEC3Param(plan.Nsec3Param.ValueString(), state.Nsec3Param.ValueString())) {
+		settings.Nsec3Param = new(plan.Nsec3Param.ValueString())
+		if *settings.Nsec3Param != "" {
+			settings.Nsec3Narrow = new(plan.Nsec3Narrow.ValueBool())
+		}
+	}
+	if known(config.APIRectify) && !plan.APIRectify.Equal(state.APIRectify) {
+		settings.APIRectify = new(plan.APIRectify.ValueBool())
+	}
+	return settings
+}
+
+// nsec3NeedsSignedZone explains why PowerDNS refuses NSEC3 parameters for a
+// zone, see nsec3Error.
+const nsec3NeedsSignedZone = "PowerDNS only accepts nsec3param for a signed zone, a zone with at least one active DNSSEC key. " +
+	"Set dnssec = true in the same configuration, so that PowerDNS adds its default keys and then applies nsec3param, " +
+	"or, with keys managed by pdns_dnssec_key, add nsec3param in a later apply, once a key of the zone is active " +
+	"(Terraform creates the keys after the zone)."
+
+// nsec3Error adds nsec3NeedsSignedZone to PowerDNS's error when it refused
+// the NSEC3 parameters because the zone is not signed.
+func nsec3Error(err error, settings pdns_client.ZoneSettings) error {
+	if settings.Nsec3Param != nil && *settings.Nsec3Param != "" && strings.Contains(err.Error(), "is not DNSSEC secured") {
+		return fmt.Errorf("%w\n\n%s", err, nsec3NeedsSignedZone)
+	}
+	return err
 }
 
 func (r *ZoneResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
