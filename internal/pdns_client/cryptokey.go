@@ -225,7 +225,9 @@ func (client *PDNSClient) CreateCryptoKey(ctx context.Context, zoneID string, ke
 	return out, nil
 }
 
-// GetCryptoKey returns one DNSSEC key of a zone.
+// GetCryptoKey returns one DNSSEC key of a zone. PowerDNS sends the private
+// key with every answer to this request, so to read keys repeatedly, such as
+// on refresh, prefer ListCryptoKeys, whose answer has none.
 func (client *PDNSClient) GetCryptoKey(ctx context.Context, zoneID string, keyID int) (CryptoKey, error) {
 	resp, err := client.doCryptoKey(ctx, http.MethodGet, zoneID, keyID, nil, http.StatusOK)
 	if err != nil {

@@ -81,8 +81,9 @@ func (f *fakePDNS) nextCryptoKeyID() int {
 //     invalid input 422;
 //   - keytype is computed, see cryptoKeyView.
 //
-// Unlike PowerDNS 5.x, key changes do not bump the zone serial, and the zone
-// dnssec flag does not follow the keys.
+// Unlike PowerDNS 5.x, key changes do not bump the zone serial, the zone
+// dnssec flag does not follow the keys, and the list is in creation order
+// (PowerDNS 5.1 with gsqlite3 lists keys in no particular order).
 func (f *fakePDNS) serveCryptoKeys(w http.ResponseWriter, r *http.Request, zone *fakeZone, segments []string) bool {
 	if len(segments) == 0 || segments[0] == "" {
 		switch r.Method {
@@ -617,11 +618,26 @@ func TestFakeCryptoKeyBehavior(t *testing.T) {
 		t.Parallel()
 		fake := newFakePDNS(t)
 		fake.addZone("example.com.")
-		rawFakeRequest(t, fake, http.MethodPost, "zones/example.com./cryptokeys", `{"keytype":"csk","algorithm":"ecdsa256"}`)
-		zone, _ := fake.zone("example.com.")
-		view := zone.cryptoKeyView(zone.cryptoKeys[0], false)
-		if _, ok := view["privatekey"]; ok {
-			t.Errorf("list view = %v", view)
+		_, created := rawFakeRequest(t, fake, http.MethodPost, "zones/example.com./cryptokeys", `{"keytype":"csk","algorithm":"ecdsa256"}`)
+		if created["privatekey"] == nil {
+			t.Fatalf("created = %v", created)
+		}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fake.srv.URL+"/api/v1/servers/localhost/zones/example.com./cryptokeys", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-API-Key", fakeAPIKey)
+		resp, err := fake.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var list []map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+			t.Fatal(err)
+		}
+		if len(list) != 1 || list[0]["dnskey"] != created["dnskey"] || list[0]["privatekey"] != nil {
+			t.Errorf("list = %v", list)
 		}
 	})
 
