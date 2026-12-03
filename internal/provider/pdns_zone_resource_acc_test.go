@@ -325,6 +325,13 @@ func TestAccZoneResourceCreateWithDNSSEC(t *testing.T) {
 		"locked without SOA record": `
   lock_dnsupdate = true
   soa            = { rname = "hostmaster", create_record = false }`,
+		// NSEC3 is in the create request of the temporary Slave too.
+		"locked with NSEC3": `
+  lock_dnsupdate = true
+  nsec3param     = "1 0 0 -"
+  nsec3narrow    = true
+  api_rectify    = false
+  soa            = { rname = "hostmaster", create_record = false }`,
 	}
 	for name, body := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -344,7 +351,16 @@ func TestAccZoneResourceCreateWithDNSSEC(t *testing.T) {
 					Check: resource.ComposeAggregateTestCheckFunc(
 						resource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "true"),
 						env.checkZoneSettings(zone, "Native", true),
+						func(s *terraform.State) error {
+							if !strings.Contains(body, "nsec3param") {
+								return nil
+							}
+							return env.checkZoneDNSSECSettings(zone, true, "1 0 0 -", true, false)(s)
+						},
 					),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+					},
 				}},
 			})
 		})
