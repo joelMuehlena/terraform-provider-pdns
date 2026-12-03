@@ -198,8 +198,9 @@ old keys or signatures. So:
   phase before you wait. PowerDNS 5.0 and later increase the SOA serial on key
   changes through the API, as the zone's `SOA-EDIT-API` says (`DEFAULT` for
   zones created through the API); 4.9 does not, so increase it there
-  (`pdnsutil increase-serial example.com`, or any record change). Zones
-  replicated through the database do not need this.
+  (`pdnsutil increase-serial example.com`, or any record change). Changes of
+  `publish_cds` and `publish_cdnskey` (zone metadata) do not increase it on
+  any version. Zones replicated through the database do not need this.
 
 ### What to check between phases
 
@@ -478,7 +479,8 @@ records. They now list the old and the new KSK.
 ```terraform
 # KSK rollover through CDS (RFC 7344): ksk3 is published but does not sign,
 # and the zone publishes CDS and CDNSKEY records for ksk2 and ksk3. Wait
-# until the parent has DS records for both.
+# until the parent has DS records for both, then at least the TTL of the old
+# DS record at the parent.
 publish_cds = ["2"]
 keys = {
   ksk2 = { type = "ksk", active = true }
@@ -487,7 +489,10 @@ keys = {
 }
 ```
 
-Wait until the parent has DS records for **both** KSKs (`dig DS`).
+Wait until the parent has DS records for **both** KSKs (`dig DS`), then
+wait at least the **TTL of the old DS record**: once the old KSK stops
+signing, a resolver that still has only its DS record cached cannot validate
+the zone (RFC 7344 appendix B; the PowerDNS guide does not mention this wait).
 
 **2.** Activate the new KSK, and in the next apply deactivate the old one.
 
@@ -546,7 +551,10 @@ RFC 6781 section 4.1.4 ("conservative" approach), the PowerDNS algorithm
 rollover guide: the new keys sign the zone before they are published, and the
 old keys keep signing after they are unpublished. During the rollover,
 responses carry signatures of both algorithms and are larger; make sure they
-get through (also over TCP). With a CSK, there is only one key per algorithm.
+get through (also over TCP). Before you start, make sure the parent accepts DS
+records of the new algorithm; resolvers that do not support it treat the zone
+as insecure once the DS points to it. With a CSK, there is only one key per
+algorithm.
 
 **1. New RRSIGs:** add a KSK and a ZSK of the new algorithm, active but **not
 published**.
@@ -618,12 +626,15 @@ The old signatures expire from caches within the largest TTL of the zone.
 ### CSK
 
 A CSK signs everything and has the DS record, so roll it like a KSK: with
-double signatures (add the new CSK active, wait, change the DS, wait, remove
-the old CSK) or with CDS records (add the new CSK inactive, wait for the parent,
-activate it and deactivate the old one, wait, remove the old CSK). As the new
-CSK also signs the zone's records, wait at least the largest TTL of the zone,
-not only the DNSKEY TTL, after it started signing before you remove the old
-one. Do not pre-publish a ZSK in a zone signed by a CSK alone while the zone
+double signatures (add the new CSK active, wait the DNSKEY TTL, change the DS,
+wait the TTL of the old DS record, remove the old CSK) or with CDS records (add
+the new CSK inactive, wait until the parent has both DS records, then the TTL of
+the old DS record and at least the DNSKEY TTL; activate the new CSK and
+deactivate the old one, wait, remove the old CSK). The new CSK also signs the
+zone's records: before it is the only one that signs them, its DNSKEY must be
+in the caches (the DNSKEY TTL), and before you remove the old CSK, wait at
+least the largest TTL of the zone after the new one started signing, not only
+the DNSKEY TTL. Do not pre-publish a ZSK in a zone signed by a CSK alone while the zone
 publishes CDS records: PowerDNS reports the inactive ZSK as a CSK and publishes
 a CDS record for it.
 
@@ -633,17 +644,26 @@ There is no shortcut that keeps the zone valid for every resolver: resolvers
 cache the old DNSKEY RRset and signatures until their TTLs expire. RFC 6781
 section 4.2 discusses the trade-off. With Terraform:
 
-- **ZSK:** add a new ZSK, active (and published), and deactivate the
-  compromised one in the next apply. Removing it immediately ends its use by
-  an attacker sooner, but resolvers that cached records signed by it fail to
-  validate them until they expire; removing it after the largest TTL of the
-  zone keeps the zone valid.
-- **KSK or CSK:** add a new KSK, active, and change the DS record at the parent
-  as soon as the parent allows, then remove the compromised key. The zone
-  stays valid for resolvers that have the old DS record cached only while the
-  old key is in the DNSKEY RRset. Removing the DS record at the parent (the
-  zone becomes insecure) is the alternative if the key must not be trusted
-  any longer.
+A compromised key can be used to forge signatures for as long as resolvers
+trust it: while its DNSKEY is published or cached (a ZSK), or while its DS
+record is at the parent or cached (a KSK or CSK). **Deactivating it does not
+help** and only makes the zone fail sooner for resolvers whose caches do not
+have the new key yet; what ends the trust is removing the key or its DS record.
+
+- **ZSK:** add a new ZSK, active and published, next to the compromised one,
+  which keeps signing. Remove the compromised ZSK once the new one is in all
+  caches, after the DNSKEY TTL. Removing it earlier makes the zone bogus for
+  resolvers that cached the DNSKEY RRset without the new ZSK; records cached
+  with only the old signatures (from before the new ZSK signed) can fail to
+  validate until the largest TTL of the zone.
+- **KSK or CSK:** add a new KSK (or CSK), active and published, next to the
+  compromised one, which keeps signing, and add its DS record at the parent
+  next to the old one. After the DNSKEY TTL, remove the old DS record at the
+  parent; after the TTL of the old DS record, remove the compromised key.
+  Removing the old DS record earlier makes the zone bogus for resolvers that
+  cached the DNSKEY RRset without the new key. If the key must not be trusted
+  any longer at all, remove all DS records at the parent instead: the zone is
+  insecure (not bogus) until you add the new DS record.
 - Never "replace" the compromised key by changing its resource: with the
   default destroy-before-create, the zone has no active key in between.
 - Anyone with the PowerDNS API key can read every private key
