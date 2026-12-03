@@ -174,10 +174,12 @@ func (d *PDNSProviderData) readCDSSettings(ctx context.Context, data *ZoneResour
 }
 
 // firstMetadataValue returns the value of a metadata kind that PowerDNS
-// uses, its first one, and whether the kind is set.
+// uses, its first one, and whether the kind is set. Kinds are compared
+// exactly, as PowerDNS looks them up: a "publish-cds" written to the
+// database by other means is not PUBLISH-CDS, and PowerDNS ignores it.
 func firstMetadataValue(metadata []pdns_client.Metadata, kind string) (string, bool) {
 	for _, md := range metadata {
-		if strings.EqualFold(md.Kind, kind) && len(md.Metadata) > 0 {
+		if md.Kind == kind && len(md.Metadata) > 0 {
 			return md.Metadata[0], true
 		}
 	}
