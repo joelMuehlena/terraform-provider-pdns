@@ -6,6 +6,7 @@ description: |-
   Manages a DNSSEC key (cryptokey) of a zone. PowerDNS generates the key pair; the private key never leaves PowerDNS through this resource and is not stored in state.
   A zone is signed as soon as one of its keys is active. PowerDNS does not rectify a zone after key changes, so the provider rectifies it after every create, update and delete (except for pre-signed zones).
   With pdns_zone: leave dnssec of the zone unset and add lifecycle { ignore_changes = [dnssec] } to it. PowerDNS reports a zone with an active key as dnssec = true; without ignore_changes, the next apply of the zone sets dnssec = false, and PowerDNS then deletes all keys of the zone, including those managed by this resource. Do not set dnssec = true either: PowerDNS then adds a default key of its own to a zone without an active key.
+  Set zone from the zone resource (zone = pdns_zone.example.name), so that Terraform changes the zone before its keys: a change of the zone's kind also sends dnssec as refreshed before the apply, and dnssec = false sent after a key was activated in parallel deletes all keys.
   Replacement and deletion: changing zone, algorithm, bits or between zsk and ksk/csk replaces the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, the DS record at the parent no longer matches the new key and validating resolvers fail to resolve the zone. The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the new key, wait, switch active, wait, remove the old key), set lifecycle { create_before_destroy = true } so that a replacement adds the new key first, and lifecycle { prevent_destroy = true } on keys whose DS is at the parent.
 ---
 
@@ -16,6 +17,8 @@ Manages a DNSSEC key (cryptokey) of a zone. PowerDNS generates the key pair; the
 A zone is signed as soon as one of its keys is `active`. PowerDNS does not rectify a zone after key changes, so the provider rectifies it after every create, update and delete (except for pre-signed zones).
 
 **With `pdns_zone`:** leave `dnssec` of the zone unset and add `lifecycle { ignore_changes = [dnssec] }` to it. PowerDNS reports a zone with an active key as `dnssec = true`; without `ignore_changes`, the next apply of the zone sets `dnssec = false`, and PowerDNS then **deletes all keys of the zone**, including those managed by this resource. Do not set `dnssec = true` either: PowerDNS then adds a default key of its own to a zone without an active key.
+
+Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform changes the zone before its keys: a change of the zone's `kind` also sends `dnssec` as refreshed before the apply, and `dnssec = false` sent after a key was activated in parallel deletes all keys.
 
 **Replacement and deletion:** changing `zone`, `algorithm`, `bits` or between `zsk` and `ksk`/`csk` replaces the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, the DS record at the parent no longer matches the new key and validating resolvers fail to resolve the zone. The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the new key, wait, switch `active`, wait, remove the old key), set `lifecycle { create_before_destroy = true }` so that a replacement adds the new key first, and `lifecycle { prevent_destroy = true }` on keys whose DS is at the parent.
 
@@ -101,7 +104,7 @@ output "example_com_ds" {
 ### Optional
 
 - `active` (Boolean) Whether the key signs the zone (creates RRSIG records). Defaults to `false`. Changes in place. A zone is signed while at least one of its keys is active; deactivating the last active key leaves the zone unsigned.
-- `bits` (Number) Size of the key in bits. Required for the RSA algorithms (1024 to 4096; 2048 or more is recommended) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it replaces the key.
+- `bits` (Number) Size of the key in bits. Required for the RSA algorithms (1024 to 4096; use at least 2048, or rather an ECDSA or EdDSA algorithm) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it replaces the key.
 - `published` (Boolean) Whether the DNSKEY record of the key is in the zone. Defaults to `true`. Changes in place.
 
 ### Read-Only

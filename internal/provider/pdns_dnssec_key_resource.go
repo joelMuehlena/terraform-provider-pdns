@@ -205,6 +205,9 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"zone sets `dnssec = false`, and PowerDNS then **deletes all keys of the zone**, including those managed by this " +
 			"resource. Do not set `dnssec = true` either: PowerDNS then adds a default key of its own to a zone without an " +
 			"active key.\n\n" +
+			"Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform changes the zone " +
+			"before its keys: a change of the zone's `kind` also sends `dnssec` as refreshed before the " +
+			"apply, and `dnssec = false` sent after a key was activated in parallel deletes all keys.\n\n" +
 			"**Replacement and deletion:** changing `zone`, `algorithm`, `bits` or between `zsk` and `ksk`/`csk` replaces " +
 			"the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any " +
 			"TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, " +
@@ -260,8 +263,8 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 				},
 			},
 			"bits": schema.Int64Attribute{
-				MarkdownDescription: "Size of the key in bits. Required for the RSA algorithms (1024 to 4096; 2048 or more is " +
-					"recommended) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it " +
+				MarkdownDescription: "Size of the key in bits. Required for the RSA algorithms (1024 to 4096; use at least 2048, " +
+					"or rather an ECDSA or EdDSA algorithm) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it " +
 					"replaces the key.",
 				Optional: true,
 				Computed: true,
