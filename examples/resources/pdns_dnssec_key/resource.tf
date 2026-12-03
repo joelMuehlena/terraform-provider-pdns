@@ -59,6 +59,25 @@ resource "pdns_dnssec_key" "rsa" {
   active    = true
 }
 
+# An existing private key, e.g. from `dnssec-keygen -a ECDSAP256SHA256` (the
+# .private file) or `pdnsutil zone export-key`. privatekey_wo is write-only
+# (Terraform/OpenTofu >= 1.11): it is never stored in state or plan. Take it
+# from a file or an ephemeral source, not from a literal in the configuration.
+resource "pdns_dnssec_key" "imported" {
+  zone                  = "example.org."
+  key_type              = "ksk"
+  privatekey_wo         = file("${path.module}/Kexample.org.+013+12345.private")
+  privatekey_wo_version = 1
+  active                = true
+
+  # A new privatekey_wo is only imported when privatekey_wo_version changes,
+  # which replaces the key. Roll keys in stages with a second resource; this
+  # at least makes a version bump add the new key before it deletes the old.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 # The SHA-256 DS record of the KSK, for the parent zone.
 output "example_com_ds" {
   value = one([for ds in pdns_dnssec_key.ksk.ds : ds if split(" ", ds)[2] == "2"])

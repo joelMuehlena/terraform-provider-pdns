@@ -3,16 +3,18 @@
 page_title: "pdns_dnssec_key Resource - pdns"
 subcategory: ""
 description: |-
-  Manages a DNSSEC key (cryptokey) of a zone. PowerDNS generates the key pair; the private key never leaves PowerDNS through this resource and is not stored in state.
+  Manages a DNSSEC key (cryptokey) of a zone. Either PowerDNS generates the key pair (set algorithm), or the resource imports an existing private key through the write-only privatekey_wo (requires Terraform >= 1.11 or OpenTofu >= 1.11). Private keys never leave PowerDNS through this resource, and privatekey_wo is not stored in state or plan.
   A zone is signed as soon as one of its keys is active. PowerDNS does not rectify a zone after key changes, so the provider rectifies it after every create, update and delete (except for pre-signed zones).
   With pdns_zone: leave dnssec of the zone unset and add lifecycle { ignore_changes = [dnssec] } to it. PowerDNS reports a zone with an active key as dnssec = true; without ignore_changes, the next apply of the zone sets dnssec = false, and PowerDNS then deletes all keys of the zone, including those managed by this resource. Do not set dnssec = true either: PowerDNS then adds a default key of its own to a zone without an active key.
   Set zone from the zone resource (zone = pdns_zone.example.name), so that Terraform changes the zone before its keys: a change of the zone's kind also sends dnssec as refreshed before the apply, and dnssec = false sent after a key was activated in parallel deletes all keys.
   Replacement and deletion: changing zone, algorithm, bits or between zsk and ksk/csk replaces the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, the DS record at the parent no longer matches the new key and validating resolvers fail to resolve the zone. The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the new key, wait, switch active, wait, remove the old key), set lifecycle { create_before_destroy = true } so that a replacement adds the new key first, and lifecycle { prevent_destroy = true } on keys whose DS is at the parent.
+  Importing a private key: set privatekey_wo to the key in the ISC format of dnssec-keygen and pdnsutil zone export-key (Private-key-format: v1.2 with Algorithm: and the key fields), and privatekey_wo_version to any number, and leave algorithm and bits unset: PowerDNS takes them from the key and reports them. The provider checks the key before it sends it, and verifies that the DNSKEY PowerDNS stored is the public key of the private key (PowerDNS itself stores some malformed keys with an empty public key); otherwise it deletes the new key again and fails. Flags in the key text are ignored, key_type decides them. As write-only values are not stored, a changed privatekey_wo is only imported when privatekey_wo_version changes too, which replaces the key: by default Terraform deletes the old key first, with the consequences described above. To roll an imported key, add the new key as another resource (e.g. a for_each over the key versions) and remove the old one in a later apply, or at least set lifecycle { create_before_destroy = true }. The provider warns at plan time when privatekey_wo no longer matches the key in PowerDNS while privatekey_wo_version is unchanged.
+  terraform import of an imported key: the import cannot know that the key came from privatekey_wo, so privatekey_wo_version is not set in state. The next plan compares privatekey_wo from the configuration with the DNSKEY of the key: if it is the same key, only privatekey_wo_version is set in state, without replacing the key; otherwise the key is replaced. Ed448 keys cannot be compared, so the provider replaces them; to keep an imported Ed448 key, add lifecycle { ignore_changes = [privatekey_wo_version] } before the apply (it also keeps later changes of the version from importing a new key, until it is removed again).
 ---
 
 # pdns_dnssec_key (Resource)
 
-Manages a DNSSEC key (cryptokey) of a zone. PowerDNS generates the key pair; the private key never leaves PowerDNS through this resource and is not stored in state.
+Manages a DNSSEC key (cryptokey) of a zone. Either PowerDNS generates the key pair (set `algorithm`), or the resource imports an existing private key through the write-only `privatekey_wo` (requires Terraform >= 1.11 or OpenTofu >= 1.11). Private keys never leave PowerDNS through this resource, and `privatekey_wo` is not stored in state or plan.
 
 A zone is signed as soon as one of its keys is `active`. PowerDNS does not rectify a zone after key changes, so the provider rectifies it after every create, update and delete (except for pre-signed zones).
 
@@ -21,6 +23,10 @@ A zone is signed as soon as one of its keys is `active`. PowerDNS does not recti
 Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform changes the zone before its keys: a change of the zone's `kind` also sends `dnssec` as refreshed before the apply, and `dnssec = false` sent after a key was activated in parallel deletes all keys.
 
 **Replacement and deletion:** changing `zone`, `algorithm`, `bits` or between `zsk` and `ksk`/`csk` replaces the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, the DS record at the parent no longer matches the new key and validating resolvers fail to resolve the zone. The provider warns at plan time when an active key would be replaced. Roll keys in stages instead (add the new key, wait, switch `active`, wait, remove the old key), set `lifecycle { create_before_destroy = true }` so that a replacement adds the new key first, and `lifecycle { prevent_destroy = true }` on keys whose DS is at the parent.
+
+**Importing a private key:** set `privatekey_wo` to the key in the ISC format of `dnssec-keygen` and `pdnsutil zone export-key` (`Private-key-format: v1.2` with `Algorithm:` and the key fields), and `privatekey_wo_version` to any number, and leave `algorithm` and `bits` unset: PowerDNS takes them from the key and reports them. The provider checks the key before it sends it, and verifies that the DNSKEY PowerDNS stored is the public key of the private key (PowerDNS itself stores some malformed keys with an empty public key); otherwise it deletes the new key again and fails. Flags in the key text are ignored, `key_type` decides them. As write-only values are not stored, a changed `privatekey_wo` is only imported when `privatekey_wo_version` changes too, which replaces the key: by default Terraform deletes the old key first, with the consequences described above. To roll an imported key, add the new key as another resource (e.g. a `for_each` over the key versions) and remove the old one in a later apply, or at least set `lifecycle { create_before_destroy = true }`. The provider warns at plan time when `privatekey_wo` no longer matches the key in PowerDNS while `privatekey_wo_version` is unchanged.
+
+**`terraform import` of an imported key:** the import cannot know that the key came from `privatekey_wo`, so `privatekey_wo_version` is not set in state. The next plan compares `privatekey_wo` from the configuration with the DNSKEY of the key: if it is the same key, only `privatekey_wo_version` is set in state, without replacing the key; otherwise the key is replaced. Ed448 keys cannot be compared, so the provider replaces them; to keep an imported Ed448 key, add `lifecycle { ignore_changes = [privatekey_wo_version] }` before the apply (it also keeps later changes of the version from importing a new key, until it is removed again).
 
 ## Example Usage
 
@@ -86,6 +92,25 @@ resource "pdns_dnssec_key" "rsa" {
   active    = true
 }
 
+# An existing private key, e.g. from `dnssec-keygen -a ECDSAP256SHA256` (the
+# .private file) or `pdnsutil zone export-key`. privatekey_wo is write-only
+# (Terraform/OpenTofu >= 1.11): it is never stored in state or plan. Take it
+# from a file or an ephemeral source, not from a literal in the configuration.
+resource "pdns_dnssec_key" "imported" {
+  zone                  = "example.org."
+  key_type              = "ksk"
+  privatekey_wo         = file("${path.module}/Kexample.org.+013+12345.private")
+  privatekey_wo_version = 1
+  active                = true
+
+  # A new privatekey_wo is only imported when privatekey_wo_version changes,
+  # which replaces the key. Roll keys in stages with a second resource; this
+  # at least makes a version bump add the new key before it deletes the old.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 # The SHA-256 DS record of the KSK, for the parent zone.
 output "example_com_ds" {
   value = one([for ds in pdns_dnssec_key.ksk.ds : ds if split(" ", ds)[2] == "2"])
@@ -97,14 +122,18 @@ output "example_com_ds" {
 
 ### Required
 
-- `algorithm` (String) DNSSEC algorithm of the key, case-insensitive: one of `ecdsa256`, `ecdsa384`, `ecdsap256sha256`, `ecdsap384sha384`, `ed25519`, `ed448`, `rsasha1`, `rsasha1-nsec3-sha1`, `rsasha256`, `rsasha512`. Which algorithms are available depends on how PowerDNS was built (`pdnsutil list-algorithms`). `ecdsa256` and `ed25519` are good defaults; the SHA-1 based `rsasha1` and `rsasha1-nsec3-sha1` should not be used for new keys (RFC 8624). Changing the algorithm replaces the key; another spelling of the same algorithm (e.g. `ecdsa256` and `ecdsap256sha256`) changes in place.
 - `key_type` (String) Type of the key: `ksk` (key signing key), `zsk` (zone signing key) or `csk` (combined signing key). PowerDNS stores `ksk` and `csk` alike, as a key with DNSKEY flags 257, and `zsk` with flags 256; changing between `ksk` and `csk` therefore only changes the state, while changing to or from `zsk` replaces the key. Which type PowerDNS reports for a key depends on the zone's other keys, see `server_key_type`.
 - `zone` (String) Name of the zone the key belongs to. Must end with a dot `.`. Changing it replaces the key.
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `active` (Boolean) Whether the key signs the zone (creates RRSIG records). Defaults to `false`. Changes in place. A zone is signed while at least one of its keys is active; deactivating the last active key leaves the zone unsigned.
-- `bits` (Number) Size of the key in bits. Required for the RSA algorithms (1024 to 4096; use at least 2048, or rather an ECDSA or EdDSA algorithm) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it replaces the key.
+- `algorithm` (String) DNSSEC algorithm of the key, case-insensitive: one of `ecdsa256`, `ecdsa384`, `ecdsap256sha256`, `ecdsap384sha384`, `ed25519`, `ed448`, `rsasha1`, `rsasha1-nsec3-sha1`, `rsasha256`, `rsasha512`. Which algorithms are available depends on how PowerDNS was built (`pdnsutil list-algorithms`). `ecdsa256` and `ed25519` are good defaults; the SHA-1 based `rsasha1` and `rsasha1-nsec3-sha1` should not be used for new keys (RFC 8624). Changing the algorithm replaces the key; another spelling of the same algorithm (e.g. `ecdsa256` and `ecdsap256sha256`) changes in place. Exactly one of `algorithm` and `privatekey_wo` must be set; with `privatekey_wo`, the algorithm of the imported key is reported here in lower case.
+- `bits` (Number) Size of the key in bits. Required for the RSA algorithms (1024 to 4096; use at least 2048, or rather an ECDSA or EdDSA algorithm) and not allowed for the others, whose size is fixed: PowerDNS reports it here. Changing it replaces the key. Not allowed with `privatekey_wo`; the size of the imported key is reported here.
+- `privatekey_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Private key to import, as a write-only attribute: it is never stored in plan or state. ISC format as written by `dnssec-keygen` (`.private` file) and `pdnsutil zone export-key`: `Private-key-format: v1.2` (or v1.3) on the first line, then `Algorithm:` (one of 5, 7, 8, 10 (RSA), 13, 14 (ECDSA), 15 and 16 (EdDSA)) and the fields of the algorithm, base64 encoded: `PrivateKey` for ECDSA and EdDSA; `Modulus`, `PublicExponent`, `PrivateExponent`, `Prime1`, `Prime2`, `Exponent1`, `Exponent2` and `Coefficient` for RSA (1024 to 4096 bits). At most 64 KiB. Requires `privatekey_wo_version`, and `algorithm` and `bits` must not be set. Only imported when the key is created, see `privatekey_wo_version`. Requires Terraform >= 1.11 or OpenTofu >= 1.11.
+- `privatekey_wo_version` (Number) Version of `privatekey_wo`. As write-only values are not stored, changing this value is what imports a changed `privatekey_wo`: it replaces the key, see the notes on replacement above. If `privatekey_wo` is still the key the resource has (the same DNSKEY), e.g. after `terraform import`, a change only updates the state.
 - `published` (Boolean) Whether the DNSKEY record of the key is in the zone. Defaults to `true`. Changes in place.
 
 ### Read-Only
@@ -133,5 +162,12 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 # ecdsap256sha256) and key_type to zsk, or to what PowerDNS reports for a KSK or
 # CSK. Another spelling of the same algorithm in the configuration (ecdsa256),
 # or ksk instead of csk, only updates the state on the next apply.
+#
+# For a key the configuration imports with privatekey_wo, the import cannot
+# set privatekey_wo_version. The next plan compares privatekey_wo with the
+# DNSKEY of the key: if it is the same key, the apply only sets
+# privatekey_wo_version in state; otherwise the key is replaced. Ed448 keys
+# cannot be compared and would be replaced: keep them with
+# lifecycle { ignore_changes = [privatekey_wo_version] }.
 terraform import pdns_dnssec_key.ksk example.com./3
 ```
