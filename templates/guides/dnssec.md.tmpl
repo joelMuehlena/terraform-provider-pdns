@@ -77,7 +77,19 @@ zone**, irreversibly, also those of `pdns_dnssec_key` (the plan shows a
 warning). `dnssec = true` on a zone whose keys are all inactive adds a default
 key next to them. To unsign a zone with explicit keys, first remove its DS
 record at the parent and wait for the DS TTL, then remove the keys from the
-configuration (or set `dnssec = false`).
+configuration.
+
+The provider refuses `dnssec = false` for a zone that is signed although it
+never applied `dnssec = true` to it: a `dnssec = false` left over from earlier
+examples next to `pdns_dnssec_key` would otherwise delete the keys on every
+second apply, and the keys created again in the next one would no longer match
+the DS record at the parent. The apply fails with "dnssec = false would delete
+keys it did not add" before it changes the zone (the plan shows it as a
+warning), also after an import or a provider upgrade. Destroying the zone is
+not affected. Remove
+`dnssec` from such a zone. To unsign it deliberately, set `dnssec = true` and
+apply (the plan updates the zone without changing it), then set
+`dnssec = false`.
 
 A KSK and a ZSK, or a single CSK? A CSK (`key_type = "csk"`) is simpler: one
 key, one DS record, and with ECDSA or Ed25519 the responses stay small. A
@@ -104,7 +116,9 @@ resource "pdns_dnssec_key" "imported" {
 }
 ```
 
-Read the key with `file()` or from an ephemeral resource, or pass it through a
+Keep `.private` files out of version control (e.g. in `.gitignore`) and
+readable only by those who run Terraform: they hold the private key. Read the
+key with `file()` or from an ephemeral resource, or pass it through a
 variable declared `ephemeral = true`. Never through a plain (even `sensitive`)
 variable: saved plan files contain the values of such variables. Write-only
 values are not stored, so a changed `privatekey_wo` is only imported when
@@ -224,9 +238,13 @@ chain of trust. `terraform plan` must show no changes after each apply.
 [`examples/guides/dnssec`](https://github.com/joelmuehlena/terraform-provider-pdns/tree/main/examples/guides/dnssec)
 keeps the keys in a map. Each phase is a `-var-file` from its `phases/`
 directory; it runs through all rollovers below against a PowerDNS server, e.g.
-the acceptance test server of the repository (`KEEP=1 test/acc/run.sh`):
+the acceptance test server of the repository (`KEEP=1 test/acc/run.sh`, API
+key `acc-test-key`; its default endpoint, plain HTTP on `127.0.0.1`, is only
+for such a local test server). Pass the API key in the environment, not in a
+file:
 
 ```shell
+export TF_VAR_pdns_api_key=... # e.g. read from your secret store
 terraform apply -var-file=phases/00-initial.tfvars
 terraform apply -var-file=phases/01-zsk-new-dnskey.tfvars
 # wait, check, and so on
@@ -445,15 +463,26 @@ With Terraform:
   key for the old one ("DNSSEC key replaced").
 - **`privatekey_wo_version`** imports a new key only by replacing the old one;
   see above.
+- **`api_rectify = false` on a signed zone:** PowerDNS then does not rectify
+  the zone after changes through the API, e.g. of `pdns_record`, so its
+  NSEC/NSEC3 records go stale and validating resolvers can get bogus answers
+  until the zone is rectified (`pdnsutil zone rectify example.com`). Leave
+  `api_rectify` unset (the server's `default-api-rectify` is `yes` by default)
+  or set it to `true`; the plan warns ("Signed zone without API rectify").
+  `pdns_dnssec_key` rectifies the zone itself after key changes.
 
 ## Troubleshooting
 
+- **"dnssec = false would delete keys it did not add":** the zone is signed
+  by keys the provider did not add with `dnssec = true`; see
+  [Signing a zone](#signing-a-zone).
 - **`terraform plan` warnings:** "Replacing an active DNSSEC key" (see above),
   "dnssec = false deletes all DNSSEC keys", "dnssec = true adds a key" and
   "dnssec is only known at apply" (`pdns_zone.dnssec` together with keys),
   "Private key not imported" (`privatekey_wo` changed without
-  `privatekey_wo_version`), "NSEC3 iterations or salt", "SHA-1 CDS digest" and
-  "CDS and CDNSKEY disagree". Read them before you apply.
+  `privatekey_wo_version`), "NSEC3 iterations or salt", "Signed zone without
+  API rectify", "SHA-1 CDS digest" and "CDS and CDNSKEY disagree". Read them
+  before you apply.
 - **Refreshing `pdns_dnssec_key` fails with HTTP 500 (`stoull`):** the zone's
   `PUBLISH-CDS` metadata holds a value that is not a list of numbers, written
   outside Terraform (the API accepts anything); PowerDNS then fails to list the

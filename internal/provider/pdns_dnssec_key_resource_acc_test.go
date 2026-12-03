@@ -3,12 +3,17 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -336,4 +341,55 @@ resource "pdns_dnssec_key" "k" {
 			},
 		},
 	})
+}
+
+// TestAccDNSSECKeyUnconfirmedCreate drops the answer to the create request
+// of a generated and of an imported key, as a timeout after PowerDNS
+// created the key would: Create finds the key it left behind (inactive and
+// unpublished) and deletes it, and a key that was there before stays.
+func TestAccDNSSECKeyUnconfirmedCreate(t *testing.T) {
+	env := testAccPreCheck(t)
+	t.Parallel()
+	imported := newTestISCKey(t, 13)
+	tests := map[string]struct {
+		plan       DNSSECKeyResourceModel
+		privateKey types.String
+		wantWarn   string
+	}{
+		"generated": {generatePlan("csk", "ecdsa256", true, true), types.StringNull(), "Incomplete key generation removed"},
+		"imported": {func() DNSSECKeyResourceModel {
+			p := generatePlan("ksk", "", true, true)
+			p.Algorithm, p.Bits, p.PrivateKeyWOVersion = types.StringUnknown(), types.Int64Unknown(), types.Int64Value(1)
+			return p
+		}(), types.StringValue(imported.text), "Incomplete import removed"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			zone := env.createZone(t, "unconfirmed-"+name)
+			other := mustCreateCryptoKey(t, env.client, zone, pdns_client.CryptoKeyCreate{KeyType: "csk", Algorithm: "ecdsa256"})
+
+			r := &DNSSECKeyResource{providerData: &PDNSProviderData{pdnsClient: pdns_client.NewPDNSClient(
+				&http.Client{Transport: lostResponseTransport{next: http.DefaultTransport}}, env.endpoint, "localhost", env.apiKey)}}
+			plan := tt.plan
+			plan.Zone = types.StringValue(zone)
+			config := plan
+			config.PrivateKeyWO = tt.privateKey
+			schema := dnssecKeySchema(t, r)
+			resp := fwresource.CreateResponse{State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(ctx), nil)}}
+			r.Create(ctx, fwresource.CreateRequest{Plan: planOf(t, r, plan), Config: configOf(t, r, config)}, &resp)
+
+			if !resp.Diagnostics.HasError() || !hasWarning(resp.Diagnostics, tt.wantWarn) {
+				t.Errorf("diags = %v, want an error and warning %q", resp.Diagnostics, tt.wantWarn)
+			}
+			keys, err := env.client.ListCryptoKeys(ctx, zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(keys) != 1 || keys[0].ID != other.ID || keys[0].DNSKey != other.DNSKey {
+				t.Errorf("keys = %+v, want only the key %d that was there before", keys, other.ID)
+			}
+		})
+	}
 }

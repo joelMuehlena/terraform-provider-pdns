@@ -118,15 +118,24 @@ also those of `pdns_dnssec_key`; the provider warns at plan time.
 **Behaviour change:** `pdns_zone.dnssec` used to default to `false`. An unset
 `dnssec` is now left alone (it reports the zone's state, and is never sent),
 so a zone signed with `pdns_dnssec_key`, `pdnsutil` or the API keeps its
-keys. Configurations that set `dnssec = true` or `false` work as before. To
-unsign a zone whose configuration has no `dnssec`, set `dnssec = false`
-explicitly. The `lifecycle { ignore_changes = [dnssec] }` workaround is no
+keys. Configurations that set `dnssec = true` or `false` work as before,
+except that `dnssec = false` no longer deletes keys the provider did not add
+(see below). To unsign a zone whose configuration has no `dnssec`, apply
+`dnssec = true`, then `dnssec = false`. The `lifecycle { ignore_changes = [dnssec] }` workaround is no
 longer needed.
 
 Earlier versions of the examples set `dnssec = false`. Remove that line from
 every zone that is signed, or is to be signed, with `pdns_dnssec_key`,
-`pdnsutil` or the API: an explicit `dnssec = false` still deletes all keys of
-the zone on the next apply once a key is active (the plan shows a warning).
+`pdnsutil` or the API. The apply fails (the plan warns) for an explicit
+`dnssec = false` on a signed zone the provider did not apply `dnssec = true`
+to, instead of deleting its keys; to unsign such a zone deliberately, apply
+`dnssec = true` once, then `dnssec = false`. Destroying the zone is not
+affected.
+
+After the upgrade (and after `terraform import`), the first plan shows an
+update of signed zones that set `dnssec = true`, with `serial` "known after
+apply": it only records that the provider applied `dnssec = true` and changes
+nothing on the server.
 
 For a parent that scans for CDS/CDNSKEY records (RFC 7344, RFC 8078), set
 `publish_cds` (DS digest types, e.g. `["2"]`) and `publish_cdnskey = "1"` on
