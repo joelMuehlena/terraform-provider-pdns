@@ -147,10 +147,15 @@ func TestZoneResourceDNSSECUnmanaged(t *testing.T) {
 				),
 			},
 			{
-				// dnssec = true on a signed zone changes nothing on the server.
+				// dnssec = true on a signed zone changes nothing on the
+				// server; the update only records it (setAppliedDNSSEC).
 				Config: zoneConfig(fake, `kind = "Master"`+zoneDNSSECBody(`dnssec = true`)),
 				ConfigPlanChecks: tfresource.ConfigPlanChecks{
-					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("pdns_zone.z", plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue("pdns_zone.z", tfjsonpath.New("serial")),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 				Check: tfresource.ComposeAggregateTestCheckFunc(
 					checkNoDNSSECSent(fake, zone),
@@ -168,6 +173,146 @@ func TestZoneResourceDNSSECUnmanaged(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestZoneResourceDNSSECFalseKeepsForeignKeys runs the case of a
+// configuration that keeps the former default dnssec = false while
+// pdns_dnssec_key signs the zone: the plan fails instead of deleting the
+// keys, as it does after an import. dnssec = true, applied once, allows the
+// deliberate unsign.
+func TestZoneResourceDNSSECFalseKeepsForeignKeys(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	const zone = "example.test."
+	signedElsewhere := regexp.MustCompile(`dnssec = false would delete keys it did not add`)
+	config := func(dnssec string) string { return zoneConfig(fake, zoneDNSSECBody(dnssec)) }
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: config(`dnssec = false`),
+				Check:  checkZoneKeys(fake, zone, 0, false),
+			},
+			{
+				// A key of pdns_dnssec_key (or pdnsutil) signs the zone.
+				PreConfig:   func() { addActiveCryptoKey(fake, zone) },
+				Config:      config(`dnssec = false`),
+				ExpectError: signedElsewhere,
+			},
+			{
+				// Removed from state, the zone stays.
+				Config: fake.providerConfig() + `
+removed {
+  from = pdns_zone.z
+  lifecycle {
+    destroy = false
+  }
+}
+`,
+				Check: checkZoneKeys(fake, zone, 1, true),
+			},
+			{
+				// Imported, the zone has no record of dnssec either.
+				Config: config(`dnssec = false`) + `
+import {
+  to = pdns_zone.z
+  id = "` + zone + `"
+}
+`,
+				ExpectError: signedElsewhere,
+			},
+			{
+				Config: config(``) + `
+import {
+  to = pdns_zone.z
+  id = "` + zone + `"
+}
+`,
+				Check: checkZoneKeys(fake, zone, 1, true),
+			},
+			{
+				Config: config(``),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: checkZoneKeys(fake, zone, 1, true),
+			},
+			{
+				Config: config(`dnssec = true`),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					checkNoDNSSECSent(fake, zone),
+					checkZoneKeys(fake, zone, 1, true),
+				),
+			},
+			{
+				Config: config(`dnssec = false`),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					checkLastPut(fake, zone, `{"dnssec":false}`),
+					checkZoneKeys(fake, zone, 0, false),
+				),
+			},
+			{
+				// Unsigned by the provider, then signed by another key: the
+				// guard holds again.
+				PreConfig:   func() { addActiveCryptoKey(fake, zone) },
+				Config:      config(`dnssec = false`),
+				ExpectError: signedElsewhere,
+			},
+			{
+				// Only known at apply: the update fails before it writes.
+				Config: config(`dnssec = terraform_data.d.output`) + `
+resource "terraform_data" "d" {
+  input = false
+}
+`,
+				ExpectError: signedElsewhere,
+			},
+			{
+				Config: config(``),
+				Check:  checkZoneKeys(fake, zone, 1, true),
+			},
+		},
+	})
+}
+
+// TestZoneResourceDNSSECSignedElsewherePlan checks the plan of dnssec for a
+// signed zone the provider did not apply dnssec = true to.
+func TestZoneResourceDNSSECSignedElsewherePlan(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	fake.addZone("example.test.")
+	r := &ZoneResource{providerData: newTestProviderData(fake)}
+	signed := dnssecZoneModel(types.BoolValue(true), types.StringValue(""))
+	signed.Serial = types.StringValue("2024010101")
+	unsigned := dnssecZoneModel(types.BoolValue(false), types.StringValue(""))
+	unsigned.Serial = signed.Serial
+
+	_, warnings, errs := zoneModifyPlanApplied(t, r, signed, dnssecZoneModel(types.BoolValue(false), types.StringNull()), false)
+	if len(errs) != 1 || !strings.Contains(errs[0], "The zone example.test. is signed, but dnssec = true was not applied") || len(warnings) != 0 {
+		t.Errorf("dnssec = false: errors = %q, warnings = %q", errs, warnings)
+	}
+	plan, _, errs := zoneModifyPlanApplied(t, r, signed, dnssecZoneModel(types.BoolValue(true), types.StringNull()), false)
+	if len(errs) != 0 || !plan.Serial.IsUnknown() {
+		t.Errorf("dnssec = true: errors = %q, serial = %s, want unknown", errs, plan.Serial)
+	}
+	for name, tc := range map[string]struct {
+		state  ZoneResourceModel
+		config types.Bool
+	}{
+		"unset":           {signed, types.BoolNull()},
+		"unknown":         {signed, types.BoolUnknown()},
+		"unsigned, false": {unsigned, types.BoolValue(false)},
+	} {
+		plan, _, errs := zoneModifyPlanApplied(t, r, tc.state, dnssecZoneModel(tc.config, types.StringNull()), false)
+		if len(errs) != 0 || plan.Serial.IsUnknown() {
+			t.Errorf("%s: errors = %q, serial = %s", name, errs, plan.Serial)
+		}
+	}
+	// Applied by the provider: dnssec = true plans nothing.
+	if plan, _, errs := zoneModifyPlan(t, r, signed, dnssecZoneModel(types.BoolValue(true), types.StringNull())); len(errs) != 0 || plan.Serial.IsUnknown() {
+		t.Errorf("applied dnssec = true: errors = %q, serial = %s", errs, plan.Serial)
+	}
 }
 
 // TestZoneResourceCreateWithoutDNSSEC checks that a zone created without
@@ -612,7 +757,15 @@ func dnssecZoneModel(dnssec types.Bool, nsec3param types.String) ZoneResourceMod
 	}
 }
 
+// zoneModifyPlan runs ModifyPlan for a zone the provider applied dnssec =
+// true to last, as far as its private state is concerned.
 func zoneModifyPlan(t *testing.T, r *ZoneResource, state, config ZoneResourceModel) (ZoneResourceModel, []string, []string) {
+	t.Helper()
+	return zoneModifyPlanApplied(t, r, state, config, true)
+}
+
+// zoneModifyPlanApplied runs ModifyPlan with the given appliedDNSSEC.
+func zoneModifyPlanApplied(t *testing.T, r *ZoneResource, state, config ZoneResourceModel, applied bool) (ZoneResourceModel, []string, []string) {
 	t.Helper()
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
@@ -635,7 +788,7 @@ func zoneModifyPlan(t *testing.T, r *ZoneResource, state, config ZoneResourceMod
 	plan := set(planned)
 	stateValue := tfsdk.State(set(state))
 	resp := resource.ModifyPlanResponse{Plan: plan}
-	r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: stateValue, Plan: plan, Config: tfsdk.Config(set(config))}, &resp)
+	r.modifyPlan(ctx, resource.ModifyPlanRequest{State: stateValue, Plan: plan, Config: tfsdk.Config(set(config))}, &resp, applied)
 	var got ZoneResourceModel
 	if diags := resp.Plan.Get(ctx, &got); diags.HasError() {
 		t.Fatal(diags)

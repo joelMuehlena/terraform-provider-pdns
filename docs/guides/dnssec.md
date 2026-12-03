@@ -77,7 +77,17 @@ zone**, irreversibly, also those of `pdns_dnssec_key` (the plan shows a
 warning). `dnssec = true` on a zone whose keys are all inactive adds a default
 key next to them. To unsign a zone with explicit keys, first remove its DS
 record at the parent and wait for the DS TTL, then remove the keys from the
-configuration (or set `dnssec = false`).
+configuration.
+
+The provider refuses `dnssec = false` for a zone that is signed although it
+never applied `dnssec = true` to it: a `dnssec = false` left over from earlier
+examples next to `pdns_dnssec_key` would otherwise delete the keys on every
+second apply, and the keys created again in the next one would no longer match
+the DS record at the parent. The plan fails with "dnssec = false would delete
+keys it did not add", also after an import or a provider upgrade. Remove
+`dnssec` from such a zone. To unsign it deliberately, set `dnssec = true` and
+apply (the plan updates the zone without changing it), then set
+`dnssec = false`.
 
 A KSK and a ZSK, or a single CSK? A CSK (`key_type = "csk"`) is simpler: one
 key, one DS record, and with ECDSA or Ed25519 the responses stay small. A
@@ -716,6 +726,9 @@ With Terraform:
 
 ## Troubleshooting
 
+- **"dnssec = false would delete keys it did not add":** the zone is signed
+  by keys the provider did not add with `dnssec = true`; see
+  [Signing a zone](#signing-a-zone).
 - **`terraform plan` warnings:** "Replacing an active DNSSEC key" (see above),
   "dnssec = false deletes all DNSSEC keys", "dnssec = true adds a key" and
   "dnssec is only known at apply" (`pdns_zone.dnssec` together with keys),

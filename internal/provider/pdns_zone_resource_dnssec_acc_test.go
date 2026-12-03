@@ -254,3 +254,101 @@ resource "pdns_dnssec_key" "k" {
 		},
 	})
 }
+
+// TestAccZoneResourceDNSSECFalseWithKeys checks that a dnssec = false left
+// over from earlier examples does not delete the keys of pdns_dnssec_key:
+// the plan after the key is activated fails, and the key stays. Applying
+// dnssec = true once allows unsigning the zone deliberately.
+func TestAccZoneResourceDNSSECFalseWithKeys(t *testing.T) {
+	env := testAccPreCheck(t)
+	zone := env.zoneName(t, "zone-false-keys")
+	zoneConfig := func(body string) string {
+		return accZoneConfig(env, zone, `
+  nameservers = [{ hostname = "ns1.example.net." }]
+  soa         = { rname = "hostmaster" }
+  `+body)
+	}
+	key := `
+resource "pdns_dnssec_key" "k" {
+  zone      = pdns_zone.z.name
+  key_type  = "csk"
+  algorithm = "ed25519"
+  active    = true
+}
+`
+	signedElsewhere := regexp.MustCompile(`dnssec = false would delete keys it did not add`)
+	managed := "257/ED25519/256 active=true published=true"
+	var keys []pdns_client.CryptoKey
+	sameKeys := func(*terraform.State) error {
+		got, err := env.client.ListCryptoKeys(context.Background(), zone)
+		if err != nil {
+			return err
+		}
+		if len(got) != 1 || len(keys) != 1 || got[0].ID != keys[0].ID || got[0].DNSKey != keys[0].DNSKey {
+			return fmt.Errorf("keys of %s changed: %+v, before %+v", zone, got, keys)
+		}
+		return nil
+	}
+
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		CheckDestroy:             env.checkZoneGone(zone),
+		Steps: []resource.TestStep{
+			{
+				Config: zoneConfig(`dnssec = false`),
+				Check:  env.checkZoneDNSSEC(zone, false),
+			},
+			{
+				// The key is created; the plan after the apply, which sees
+				// the zone signed, fails.
+				Config:      zoneConfig(`dnssec = false`) + key,
+				ExpectError: signedElsewhere,
+			},
+			{
+				PreConfig: func() {
+					var err error
+					if keys, err = env.client.ListCryptoKeys(context.Background(), zone); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:      zoneConfig(`dnssec = false`) + key,
+				ExpectError: signedElsewhere,
+			},
+			{
+				Config: zoneConfig(``) + key,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					env.checkCryptoKeys(zone, managed),
+					sameKeys,
+				),
+			},
+			{
+				// Recorded by an update that changes nothing.
+				Config: zoneConfig(`dnssec = true`) + key,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply:             []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_zone.z", plancheck.ResourceActionUpdate)},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: sameKeys,
+			},
+			{
+				// Now dnssec = false unsigns the zone; the key is no longer
+				// managed, so it is not created again.
+				Config: zoneConfig(`dnssec = false`) + `
+removed {
+  from = pdns_dnssec_key.k
+  lifecycle {
+    destroy = false
+  }
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					env.checkZoneDNSSEC(zone, false),
+					env.checkCryptoKeys(zone),
+				),
+			},
+		},
+	})
+}
