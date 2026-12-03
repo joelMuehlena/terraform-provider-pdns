@@ -557,6 +557,16 @@ func TestDNSSECKeyResourceDeleteReusedID(t *testing.T) {
 	if keys := fakeCryptoKeys(t, fake, "example.com."); keys[0].active {
 		t.Errorf("keys = %+v, want the key unchanged", keys)
 	}
+
+	// And for an update that only changes the state (another spelling of
+	// the algorithm), which would otherwise take over the other key.
+	resp = resource.UpdateResponse{State: tfsdk.State{Schema: dnssecKeySchema(t, r)}}
+	plan = state
+	plan.Algorithm = types.StringValue("ecdsap256sha256")
+	r.Update(ctx, resource.UpdateRequest{Plan: planOf(t, r, plan), State: stateOf(t, r, state)}, &resp)
+	if !hasError(resp.Diagnostics, "DNSSEC key replaced") {
+		t.Errorf("diags = %v", resp.Diagnostics)
+	}
 }
 
 // Deleting or deactivating the only active key of a zone warns.
