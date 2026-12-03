@@ -429,6 +429,16 @@ func TestCryptoKeyCreateRedactsPrivateKey(t *testing.T) {
 		}
 	}
 
+	// Verbs that do not use String print the fields; the format is a variable
+	// because vet rejects these verbs for a struct.
+	hexKey := fmt.Sprintf("%x", testPrivateKey)
+	for _, format := range []string{"%d", "%x", "%X", "%t", "%10.3v", "%-8s"} {
+		out := fmt.Sprintf(format, req)
+		if strings.Contains(out, "c2VjcmV0") || strings.Contains(out, "PrivateKey: ") || strings.Contains(strings.ToLower(out), hexKey[:40]) {
+			t.Errorf("%s leaks the private key: %s", format, out)
+		}
+	}
+
 	// Without a private key there is nothing to redact.
 	if s := (CryptoKeyCreate{KeyType: "zsk"}).String(); strings.Contains(s, redacted) {
 		t.Errorf("String() = %s", s)

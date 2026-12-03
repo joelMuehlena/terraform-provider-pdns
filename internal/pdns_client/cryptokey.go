@@ -50,10 +50,12 @@ type CryptoKey struct {
 // unless PrivateKey is set; then Algorithm and Bits must be empty, as
 // PowerDNS rejects them together with a private key.
 //
-// The private key must never be logged or printed: String, GoString,
+// The private key must never be logged or printed: Format, String, GoString,
 // LogValue and MarshalJSON redact it, so it does not leak through fmt verbs,
 // wrapped errors, slog or a JSON log field. The client sends the key through
-// an unexported wire type.
+// an unexported wire type. fmt cannot call these methods on a value in an
+// unexported struct field and prints its fields as they are, so never keep a
+// request in one.
 type CryptoKeyCreate struct {
 	// KeyType is "ksk", "zsk" or "csk" (csk is stored like ksk, flags 257).
 	KeyType string
@@ -102,6 +104,20 @@ func (c CryptoKeyCreate) String() string {
 
 func (c CryptoKeyCreate) GoString() string {
 	return fmt.Sprintf("%#v", c.redactedWire())
+}
+
+// Format implements fmt.Formatter. fmt only uses String and GoString for
+// %v, %s, %q, %x and %X; every other verb, such as %d, would print the fields
+// of the struct, the private key included.
+func (c CryptoKeyCreate) Format(f fmt.State, verb rune) {
+	switch {
+	case verb == 'v' && f.Flag('#'):
+		_, _ = io.WriteString(f, c.GoString())
+	case verb == 'v' || verb == 's' || verb == 'q':
+		_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), c.String())
+	default:
+		_, _ = fmt.Fprintf(f, fmt.FormatString(f, verb), c.redactedWire())
+	}
 }
 
 // LogValue implements slog.LogValuer.
