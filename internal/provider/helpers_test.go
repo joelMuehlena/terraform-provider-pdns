@@ -82,6 +82,7 @@ func TestIsNotFound(t *testing.T) {
 	}{
 		{&pdns_client.PDNSZoneNotFoundError{}, true},
 		{&pdns_client.PDNSTSIGKeyNotFoundError{}, true},
+		{&pdns_client.PDNSCryptoKeyNotFoundError{}, true},
 		{fmt.Errorf("wrapped: %w", &pdns_client.PDNSZoneNotFoundError{}), true},
 		{&pdns_client.PDNSUnauthorizedError{}, false},
 		{errors.New("other"), false},
@@ -103,6 +104,7 @@ func TestHandleClientError(t *testing.T) {
 		{&pdns_client.PDNSUnauthorizedError{}, "Authorization Error"},
 		{&pdns_client.PDNSZoneNotFoundError{ZoneID: "z."}, "Zone not found"},
 		{&pdns_client.PDNSTSIGKeyNotFoundError{KeyID: "k."}, "TSIG key not found"},
+		{&pdns_client.PDNSCryptoKeyNotFoundError{ZoneID: "z.", KeyID: 1}, "DNSSEC key not found"},
 		{errors.New("boom"), "Client Error"},
 	}
 	for _, tt := range tests {
