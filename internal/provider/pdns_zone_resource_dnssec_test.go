@@ -465,6 +465,45 @@ func TestZoneResourceAPIRectifyUnset(t *testing.T) {
 	})
 }
 
+// TestZoneResourceUnknownDNSSEC checks a dnssec that is only known at
+// apply: the plan leaves the NSEC3 settings unknown, and the apply that
+// turns out to unsign the zone reads them back.
+func TestZoneResourceUnknownDNSSEC(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	const zone = "example.test."
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: zoneConfig(fake, zoneDNSSECBody(`dnssec = true
+  nsec3param = "1 0 0 -"`)),
+				Check: checkZoneKeys(fake, zone, 1, true),
+			},
+			{
+				Config: zoneConfig(fake, zoneDNSSECBody(`dnssec = terraform_data.d.output`)) + `
+resource "terraform_data" "d" {
+  input = false
+}
+`,
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectUnknownValue("pdns_zone.z", tfjsonpath.New("nsec3param")),
+						plancheck.ExpectUnknownValue("pdns_zone.z", tfjsonpath.New("nsec3narrow")),
+					},
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("pdns_zone.z", "dnssec", "false"),
+					tfresource.TestCheckResourceAttr("pdns_zone.z", "nsec3param", ""),
+					checkZoneKeys(fake, zone, 0, false),
+				),
+			},
+		},
+	})
+}
+
 // TestZoneResourceDNSSECValidation checks the configuration checks of the
 // DNSSEC settings.
 func TestZoneResourceDNSSECValidation(t *testing.T) {
@@ -641,6 +680,19 @@ func TestZoneResourceDNSSECSwitchWarnings(t *testing.T) {
 	if _, warnings, _ := zoneModifyPlan(t, r, unsigned, dnssecZoneModel(types.BoolValue(true), types.StringNull())); len(warnings) != 1 ||
 		!strings.Contains(warnings[0], "has 2 DNSSEC keys, but none is active") {
 		t.Errorf("dnssec = true: warnings = %q", warnings)
+	}
+
+	// dnssec only known at apply: NSEC3 may be reset, and keys deleted.
+	plan, warnings, errs = zoneModifyPlan(t, r, signed, dnssecZoneModel(types.BoolUnknown(), types.StringNull()))
+	if len(errs) != 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "dnssec of the signed zone example.test. is only known at apply") {
+		t.Errorf("unknown dnssec: warnings = %q, errors = %q", warnings, errs)
+	}
+	if !plan.Nsec3Param.IsUnknown() || !plan.Nsec3Narrow.IsUnknown() {
+		t.Errorf("unknown dnssec: planned nsec3param = %s, nsec3narrow = %s, want unknown", plan.Nsec3Param, plan.Nsec3Narrow)
+	}
+	plan, warnings, _ = zoneModifyPlan(t, r, unsigned, dnssecZoneModel(types.BoolUnknown(), types.StringValue("")))
+	if len(warnings) != 0 || plan.Nsec3Param.ValueString() != "" {
+		t.Errorf("unknown dnssec of an unsigned zone with nsec3param: warnings = %q, planned nsec3param = %s", warnings, plan.Nsec3Param)
 	}
 
 	// The key list fails: the warning is still given.
