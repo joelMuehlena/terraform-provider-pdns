@@ -246,8 +246,8 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"so the provider rectifies it after every create, update and delete (except for pre-signed zones).\n\n" +
 			"**With `pdns_zone`:** leave `dnssec` of the zone unset. The zone then reports `dnssec = true` once a key is " +
 			"active, without changing anything. Do not set `dnssec = false`: PowerDNS then **deletes all keys of the zone**, " +
-			"including those managed by this resource (the provider warns at plan time). Do not set `dnssec = true` either: " +
-			"PowerDNS then adds a default key of its own to a zone without an active key. `nsec3param` of the zone can only be " +
+			"including those managed by this resource (the plan fails instead, unless the provider applied `dnssec = true` to the " +
+			"zone). Do not set `dnssec = true` either: PowerDNS then adds a default key of its own to a zone without an active key. `nsec3param` of the zone can only be " +
 			"set once a key is active, so add it in a later apply than the first active key.\n\n" +
 			"Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform creates and changes the " +
 			"zone before its keys and destroys the keys before the zone.\n\n" +
