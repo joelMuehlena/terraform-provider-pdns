@@ -83,8 +83,10 @@ The provider refuses `dnssec = false` for a zone that is signed although it
 never applied `dnssec = true` to it: a `dnssec = false` left over from earlier
 examples next to `pdns_dnssec_key` would otherwise delete the keys on every
 second apply, and the keys created again in the next one would no longer match
-the DS record at the parent. The plan fails with "dnssec = false would delete
-keys it did not add", also after an import or a provider upgrade. Remove
+the DS record at the parent. The apply fails with "dnssec = false would delete
+keys it did not add" before it changes the zone (the plan shows it as a
+warning), also after an import or a provider upgrade. Destroying the zone is
+not affected. Remove
 `dnssec` from such a zone. To unsign it deliberately, set `dnssec = true` and
 apply (the plan updates the zone without changing it), then set
 `dnssec = false`.

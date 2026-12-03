@@ -257,7 +257,7 @@ resource "pdns_dnssec_key" "k" {
 
 // TestAccZoneResourceDNSSECFalseWithKeys checks that a dnssec = false left
 // over from earlier examples does not delete the keys of pdns_dnssec_key:
-// the plan after the key is activated fails, and the key stays. Applying
+// the apply after the key is activated fails, and the key stays. Applying
 // dnssec = true once allows unsigning the zone deliberately.
 func TestAccZoneResourceDNSSECFalseWithKeys(t *testing.T) {
 	env := testAccPreCheck(t)
@@ -300,9 +300,10 @@ resource "pdns_dnssec_key" "k" {
 			},
 			{
 				// The key is created; the plan after the apply, which sees
-				// the zone signed, fails.
-				Config:      zoneConfig(`dnssec = false`) + key,
-				ExpectError: signedElsewhere,
+				// the zone signed, would set dnssec = false (with a warning
+				// that the apply fails).
+				Config:             zoneConfig(`dnssec = false`) + key,
+				ExpectNonEmptyPlan: true,
 			},
 			{
 				PreConfig: func() {

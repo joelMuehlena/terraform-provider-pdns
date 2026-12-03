@@ -126,10 +126,16 @@ longer needed.
 
 Earlier versions of the examples set `dnssec = false`. Remove that line from
 every zone that is signed, or is to be signed, with `pdns_dnssec_key`,
-`pdnsutil` or the API. The plan fails for an explicit `dnssec = false` on a
-signed zone the provider did not apply `dnssec = true` to, instead of deleting
-its keys; to unsign such a zone deliberately, apply `dnssec = true` once, then
-`dnssec = false`.
+`pdnsutil` or the API. The apply fails (the plan warns) for an explicit
+`dnssec = false` on a signed zone the provider did not apply `dnssec = true`
+to, instead of deleting its keys; to unsign such a zone deliberately, apply
+`dnssec = true` once, then `dnssec = false`. Destroying the zone is not
+affected.
+
+After the upgrade (and after `terraform import`), the first plan shows an
+update of signed zones that set `dnssec = true`, with `serial` "known after
+apply": it only records that the provider applied `dnssec = true` and changes
+nothing on the server.
 
 For a parent that scans for CDS/CDNSKEY records (RFC 7344, RFC 8078), set
 `publish_cds` (DS digest types, e.g. `["2"]`) and `publish_cdnskey = "1"` on

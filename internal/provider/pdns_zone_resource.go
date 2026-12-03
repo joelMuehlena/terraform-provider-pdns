@@ -211,7 +211,7 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they " +
 			"report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` " +
 			"defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone. Earlier examples set " +
-			"`dnssec = false`: remove it from zones signed with `pdns_dnssec_key` or outside Terraform (the plan fails " +
+			"`dnssec = false`: remove it from zones signed with `pdns_dnssec_key` or outside Terraform (the apply fails " +
 			"while it would delete keys the provider did not add, see `dnssec`). See the [DNSSEC guide](../guides/dnssec.md).\n\n" +
 			"**CDS/CDNSKEY:** `publish_cds` and `publish_cdnskey` publish the records a parent that scans for them uses to " +
 			"update the zone's DS records (e.g. in a KSK rollover, see the DNSSEC guide). They are only changed and reported while set; removing " +
@@ -244,8 +244,9 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 					"`false`: PowerDNS **deletes all keys of the zone, irreversibly** (their private keys are lost, also those of " +
 					"keys managed by `pdns_dnssec_key`) and switches it to NSEC. The provider warns at plan time when this deletes keys. " +
 					"If the parent has a DS record for the zone, remove it and wait for its TTL first, or validating resolvers fail " +
-					"to resolve the zone. The plan fails instead if the zone is signed but the provider did not apply `dnssec = true` " +
-					"to it (its keys come from `pdns_dnssec_key`, `pdnsutil`, or from before an import or a provider upgrade): " +
+					"to resolve the zone. The apply fails instead (before it changes the zone; the plan warns) if the zone is signed but the " +
+					"provider did not apply `dnssec = true` to it (its keys come from `pdns_dnssec_key`, `pdnsutil`, or from before " +
+					"an import or a provider upgrade): " +
 					"remove `dnssec` then, or, to unsign the zone deliberately, apply `dnssec = true` once (an update that changes " +
 					"nothing but the serial in the plan) and then `false`.\n\n" +
 					"Removing `dnssec` from the configuration leaves the zone as it is. Provider versions before DNSSEC key " +
@@ -708,13 +709,20 @@ func (r *ZoneResource) modifyPlan(ctx context.Context, req resource.ModifyPlanRe
 }
 
 // planSignedElsewhere plans dnssec for a signed zone the provider did not
-// apply dnssec = true to (see appliedDNSSEC): dnssec = false fails, and
-// dnssec = true, which changes nothing on the server, plans an update that
-// records it (setAppliedDNSSEC), so that a later dnssec = false unsigns the
-// zone as asked. The serial is computed, so that update shows as a change of
-// it. It returns false if the plan failed.
+// apply dnssec = true to (see appliedDNSSEC): dnssec = false is refused by
+// Update (checkUnsignAtApply), and dnssec = true, which changes nothing on
+// the server, plans an update that records it (setAppliedDNSSEC), so that a
+// later dnssec = false unsigns the zone as asked. The serial is computed, so
+// that update shows as a change of it. It returns false if the apply will
+// refuse dnssec = false.
+//
+// The plan only warns about dnssec = false: Terraform also plans the
+// configuration in the refresh before a destroy, where an error would refuse
+// the destroy, and ModifyPlan cannot tell that plan apart.
 func planSignedElsewhere(ctx context.Context, state, config ZoneResourceModel, applied bool, resp *resource.ModifyPlanResponse) bool {
-	if unsignsElsewhere(&resp.Diagnostics, state, config, applied) {
+	if unsignsElsewhere(state, config, applied) {
+		resp.Diagnostics.AddAttributeWarning(path.Root("dnssec"), dnssecSignedElsewhereSummary,
+			fmt.Sprintf("Applying this plan fails before it changes the zone. "+dnssecSignedElsewhere, state.Name.ValueString()))
 		return false
 	}
 	if !applied && known(config.DNSSec) && config.DNSSec.ValueBool() && known(state.DNSSec) && state.DNSSec.ValueBool() {
@@ -723,23 +731,23 @@ func planSignedElsewhere(ctx context.Context, state, config ZoneResourceModel, a
 	return true
 }
 
-// checkUnsignAtApply returns the error of unsignsElsewhere for an update,
-// with the private state the plan left.
+// checkUnsignAtApply refuses an update that sets dnssec = false for a signed
+// zone the provider did not apply dnssec = true to (unsignsElsewhere), with
+// the private state the plan left. It runs before the update writes
+// anything; the plan only warns (see planSignedElsewhere).
 func checkUnsignAtApply(ctx context.Context, private privateData, state, config ZoneResourceModel) diag.Diagnostics {
 	applied, diags := appliedDNSSEC(ctx, private)
-	unsignsElsewhere(&diags, state, config, applied)
+	if unsignsElsewhere(state, config, applied) {
+		diags.AddAttributeError(path.Root("dnssec"), dnssecSignedElsewhereSummary,
+			fmt.Sprintf(dnssecSignedElsewhere, state.Name.ValueString()))
+	}
 	return diags
 }
 
-// unsignsElsewhere adds an error and returns true if config sets dnssec =
-// false for a signed zone the provider did not apply dnssec = true to.
-func unsignsElsewhere(diags *diag.Diagnostics, state, config ZoneResourceModel, applied bool) bool {
-	if applied || !known(config.DNSSec) || config.DNSSec.ValueBool() || !known(state.DNSSec) || !state.DNSSec.ValueBool() {
-		return false
-	}
-	diags.AddAttributeError(path.Root("dnssec"), "dnssec = false would delete keys it did not add",
-		fmt.Sprintf(dnssecSignedElsewhere, state.Name.ValueString()))
-	return true
+// unsignsElsewhere reports whether config sets dnssec = false for a signed
+// zone the provider did not apply dnssec = true to.
+func unsignsElsewhere(state, config ZoneResourceModel, applied bool) bool {
+	return !applied && known(config.DNSSec) && !config.DNSSec.ValueBool() && known(state.DNSSec) && state.DNSSec.ValueBool()
 }
 
 // warnUnrectifiedSigned warns about api_rectify = false for a zone that is
@@ -773,11 +781,15 @@ func warnUnrectifiedSigned(config ZoneResourceModel, stateDNSSEC types.Bool, dia
 // the dnssec value the provider last applied (see setAppliedDNSSEC).
 const privateDNSSECKey = "dnssec_applied"
 
-// dnssecSignedElsewhere explains why ModifyPlan refuses dnssec = false for a
+// dnssecSignedElsewhereSummary is the summary of the diagnostics about
+// dnssec = false for a zone the provider did not sign.
+const dnssecSignedElsewhereSummary = "dnssec = false would delete keys it did not add"
+
+// dnssecSignedElsewhere explains why Update refuses dnssec = false for a
 // zone that the provider did not sign, with the zone name as argument.
 const dnssecSignedElsewhere = "The zone %s is signed, but dnssec = true was not applied to it by this provider: its active DNSSEC keys " +
 	"were added in another way, e.g. by pdns_dnssec_key resources, pdnsutil, or before the zone was imported or the provider " +
-	"was upgraded. With dnssec = false, PowerDNS would delete all of them irreversibly. Keys managed by pdns_dnssec_key would " +
+	"was upgraded (or the zone is pre-signed). With dnssec = false, PowerDNS would delete all of them irreversibly. Keys managed by pdns_dnssec_key would " +
 	"then be created again on the next apply, with new key material that no longer matches the DS record at the parent, " +
 	"so validating resolvers would fail to resolve the zone, and the same would happen on every following apply.\n\n" +
 	"Remove dnssec from the configuration (the provider then leaves the zone's DNSSEC state alone; this is what zones " +
@@ -1263,8 +1275,8 @@ func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	// A dnssec that was unknown at plan time is checked now, before anything
-	// is written (see planSignedElsewhere).
+	// Refused here, before anything is written, not in the plan (see
+	// planSignedElsewhere); this also covers a dnssec only known at apply.
 	resp.Diagnostics.Append(checkUnsignAtApply(ctx, req.Private, state, config)...)
 
 	if resp.Diagnostics.HasError() {
