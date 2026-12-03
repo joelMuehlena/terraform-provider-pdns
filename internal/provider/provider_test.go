@@ -91,7 +91,7 @@ func TestSchemasAreValid(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"pdns_zone", "pdns_record", "pdns_tsig_key", "pdns_zone_tsig_key"} {
+	for _, want := range []string{"pdns_zone", "pdns_record", "pdns_tsig_key", "pdns_zone_tsig_key", "pdns_dnssec_key"} {
 		if !names[want] {
 			t.Errorf("resource %s is not registered", want)
 		}

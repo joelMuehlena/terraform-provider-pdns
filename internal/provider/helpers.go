@@ -32,6 +32,7 @@ func handleClientError(diags *diag.Diagnostics, err error) bool {
 	var unauthorizedError *pdns_client.PDNSUnauthorizedError
 	var notFoundError *pdns_client.PDNSZoneNotFoundError
 	var keyNotFoundError *pdns_client.PDNSTSIGKeyNotFoundError
+	var cryptoKeyNotFoundError *pdns_client.PDNSCryptoKeyNotFoundError
 	switch {
 	case errors.As(err, &unauthorizedError):
 		diags.AddError("Authorization Error", "Not authorized to access pdns api")
@@ -39,6 +40,8 @@ func handleClientError(diags *diag.Diagnostics, err error) bool {
 		diags.AddError("Zone not found", notFoundError.Error())
 	case errors.As(err, &keyNotFoundError):
 		diags.AddError("TSIG key not found", keyNotFoundError.Error())
+	case errors.As(err, &cryptoKeyNotFoundError):
+		diags.AddError("DNSSEC key not found", cryptoKeyNotFoundError.Error())
 	default:
 		diags.AddError("Client Error", fmt.Sprintf("Unable to do http request to pdns API, got error: %s", err))
 	}
@@ -46,12 +49,13 @@ func handleClientError(diags *diag.Diagnostics, err error) bool {
 	return true
 }
 
-// isNotFound reports whether err signals that the requested zone or TSIG key
-// does not exist on the server.
+// isNotFound reports whether err signals that the requested zone, TSIG key
+// or DNSSEC key does not exist on the server.
 func isNotFound(err error) bool {
 	var zoneNotFound *pdns_client.PDNSZoneNotFoundError
 	var keyNotFound *pdns_client.PDNSTSIGKeyNotFoundError
-	return errors.As(err, &zoneNotFound) || errors.As(err, &keyNotFound)
+	var cryptoKeyNotFound *pdns_client.PDNSCryptoKeyNotFoundError
+	return errors.As(err, &zoneNotFound) || errors.As(err, &keyNotFound) || errors.As(err, &cryptoKeyNotFound)
 }
 
 // sameDNSName compares two DNS names, ignoring a trailing dot. Like DNS
