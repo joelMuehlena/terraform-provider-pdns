@@ -903,6 +903,42 @@ func TestZoneResourceDNSSECSwitchWarnings(t *testing.T) {
 	}
 }
 
+// TestZoneResourceUnrectifiedSignedWarning checks the warning for
+// api_rectify = false on a zone that is or will be signed.
+func TestZoneResourceUnrectifiedSignedWarning(t *testing.T) {
+	t.Parallel()
+	r := &ZoneResource{}
+	signed := dnssecZoneModel(types.BoolValue(true), types.StringValue(""))
+	unsigned := dnssecZoneModel(types.BoolValue(false), types.StringValue(""))
+	config := func(dnssec, apiRectify types.Bool) ZoneResourceModel {
+		m := dnssecZoneModel(dnssec, types.StringNull())
+		m.APIRectify = apiRectify
+		return m
+	}
+	off, on := types.BoolValue(false), types.BoolValue(true)
+	tests := []struct {
+		name   string
+		state  ZoneResourceModel
+		config ZoneResourceModel
+		want   bool
+	}{
+		{"signed by keys", signed, config(types.BoolNull(), off), true},
+		{"signed by dnssec", signed, config(on, off), true},
+		{"being signed", unsigned, config(on, off), true},
+		{"being unsigned", signed, config(off, off), false},
+		{"unsigned", unsigned, config(types.BoolNull(), off), false},
+		{"rectified", signed, config(types.BoolNull(), on), false},
+		{"unset", signed, config(types.BoolNull(), types.BoolNull()), false},
+	}
+	for _, tt := range tests {
+		_, warnings, errs := zoneModifyPlan(t, r, tt.state, tt.config)
+		got := slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, "Signed zone without API rectify") })
+		if got != tt.want || len(errs) != 0 {
+			t.Errorf("%s: warnings = %q, errors = %q, want warning %t", tt.name, warnings, errs, tt.want)
+		}
+	}
+}
+
 // TestZoneResourceUpgradeStateWithoutDNSSECSettings reads state written by
 // provider versions without nsec3param, nsec3narrow and api_rectify: they
 // are null, Read fills them in, and the former default dnssec = false is

@@ -110,6 +110,8 @@ resource "pdns_dnssec_key" "cds_example_com" {
 ### Optional
 
 - `api_rectify` (Boolean) Whether PowerDNS rectifies the zone (the ordername and auth fields DNSSEC needs) after every change through the API, the zone's `API-RECTIFY` metadata. When not set, the provider does not change it and only reports it: `null` when the metadata is not set, in which case the server setting `default-api-rectify` applies, which is `yes` by default. Removing it from the configuration leaves the metadata as it is.
+
+Keep it `true` (or unset, with the default `default-api-rectify`) on signed zones: with `false`, changes of `pdns_record` and other API writes no longer rectify the zone, its NSEC/NSEC3 records go stale and validating resolvers can get bogus answers for the zone, until it is rectified (`pdnsutil zone rectify`). The provider warns at plan time when `api_rectify = false` is set for a signed zone.
 - `dnssec` (Boolean) Whether the zone is DNSSEC signed. PowerDNS reports a zone as signed while it has at least one active key (or is pre-signed). When not set, the provider does not change the zone's DNSSEC state and only reports it: set it to manage the zone's keys through PowerDNS's defaults, leave it unset when the keys are managed with `pdns_dnssec_key` or outside Terraform. See the [DNSSEC guide](../guides/dnssec.md).
 
 `true`: on a zone without an active key, PowerDNS adds its default keys (`default-ksk-algorithm`, `default-zsk-algorithm`; by default one active ECDSA P-256 key, reported as CSK), also when the zone has inactive keys. On a zone that has an active key, nothing changes.

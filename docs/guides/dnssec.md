@@ -723,6 +723,13 @@ With Terraform:
   key for the old one ("DNSSEC key replaced").
 - **`privatekey_wo_version`** imports a new key only by replacing the old one;
   see above.
+- **`api_rectify = false` on a signed zone:** PowerDNS then does not rectify
+  the zone after changes through the API, e.g. of `pdns_record`, so its
+  NSEC/NSEC3 records go stale and validating resolvers can get bogus answers
+  until the zone is rectified (`pdnsutil zone rectify example.com`). Leave
+  `api_rectify` unset (the server's `default-api-rectify` is `yes` by default)
+  or set it to `true`; the plan warns ("Signed zone without API rectify").
+  `pdns_dnssec_key` rectifies the zone itself after key changes.
 
 ## Troubleshooting
 
@@ -733,8 +740,9 @@ With Terraform:
   "dnssec = false deletes all DNSSEC keys", "dnssec = true adds a key" and
   "dnssec is only known at apply" (`pdns_zone.dnssec` together with keys),
   "Private key not imported" (`privatekey_wo` changed without
-  `privatekey_wo_version`), "NSEC3 iterations or salt", "SHA-1 CDS digest" and
-  "CDS and CDNSKEY disagree". Read them before you apply.
+  `privatekey_wo_version`), "NSEC3 iterations or salt", "Signed zone without
+  API rectify", "SHA-1 CDS digest" and "CDS and CDNSKEY disagree". Read them
+  before you apply.
 - **Refreshing `pdns_dnssec_key` fails with HTTP 500 (`stoull`):** the zone's
   `PUBLISH-CDS` metadata holds a value that is not a list of numbers, written
   outside Terraform (the API accepts anything); PowerDNS then fails to list the
