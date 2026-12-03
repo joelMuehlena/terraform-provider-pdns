@@ -326,6 +326,41 @@ func TestZoneResourceCDSValidation(t *testing.T) {
 			step(`publish_cds = ["SHA256"]`, `value must be one of`),
 			step(`publish_cds = ["0", "2"]`, `"0" publishes the CDS record that asks the parent to delete`),
 			step(`publish_cdnskey = "yes"`, `value must be one of`),
+			// PowerDNS parses these as 2, but they are not the canonical
+			// form the state compares with.
+			step(`publish_cds = ["02"]`, `value must be one of`),
+			step(`publish_cds = ["+2"]`, `value must be one of`),
+			step(`publish_cds = [" 2"]`, `value must be one of`),
+			step(`publish_cdnskey = " 1"`, `value must be one of`),
+		},
+	})
+	if z, ok := fake.zone("example.test."); ok {
+		t.Errorf("a zone was created: %+v", z)
+	}
+}
+
+// TestZoneResourceCDSValidationUnknownAtPlan checks that values only known
+// at apply are validated as well before anything is written: Terraform
+// validates the configuration again once they are known.
+func TestZoneResourceCDSValidationUnknownAtPlan(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	// The id of terraform_data is unknown until it is created.
+	later := `${substr(terraform_data.later.id, 0, 0)}`
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: `resource "terraform_data" "later" {}
+` + zoneConfig(fake, zoneDNSSECBody(`publish_cds = ["`+later+`3"]`)),
+				ExpectError: regexp.MustCompile(`value must be one of`),
+			},
+			{
+				Config: `resource "terraform_data" "later" {}
+` + zoneConfig(fake, zoneDNSSECBody(`publish_cdnskey = "`+later+`yes"`)),
+				ExpectError: regexp.MustCompile(`value must be one of`),
+			},
 		},
 	})
 	if z, ok := fake.zone("example.test."); ok {
@@ -427,8 +462,13 @@ func TestCDSMetadata(t *testing.T) {
 		{[]pdns_client.Metadata{{Kind: "PUBLISH-CDS", Metadata: []string{}}}, types.SetNull(types.StringType), types.StringNull(), "no values"},
 		{[]pdns_client.Metadata{{Kind: "PUBLISH-CDS", Metadata: []string{"2, 4,2"}}, {Kind: "PUBLISH-CDNSKEY", Metadata: []string{"1", "0"}}},
 			set("2", "4"), types.StringValue("1"), "spaces, duplicates, first value"},
-		{[]pdns_client.Metadata{{Kind: "publish-cds", Metadata: []string{""}}, {Kind: "PUBLISH-CDNSKEY", Metadata: []string{""}}},
-			set(), types.StringValue(""), "empty value, kind case"},
+		{[]pdns_client.Metadata{{Kind: "PUBLISH-CDS", Metadata: []string{""}}, {Kind: "PUBLISH-CDNSKEY", Metadata: []string{""}}},
+			set(), types.StringValue(""), "empty value"},
+		// PowerDNS looks kinds up exactly: it serves no CDS records for a
+		// lower-case kind that pdnsutil or the database can hold (the API
+		// refuses it), verified on 5.1.7.
+		{[]pdns_client.Metadata{{Kind: "publish-cds", Metadata: []string{"2"}}, {Kind: "publish-cdnskey", Metadata: []string{"1"}}},
+			types.SetNull(types.StringType), types.StringNull(), "kind case"},
 	} {
 		if got := publishCDSValue(tc.metadata); !got.Equal(tc.cds) {
 			t.Errorf("%s: publish_cds = %s, want %s", tc.description, got, tc.cds)
