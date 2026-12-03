@@ -296,7 +296,11 @@ func (r *ZoneResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "Whether PowerDNS rectifies the zone (the ordername and auth fields DNSSEC needs) after every " +
 					"change through the API, the zone's `API-RECTIFY` metadata. When not set, the provider does not change it and " +
 					"only reports it: `null` when the metadata is not set, in which case the server setting `default-api-rectify` " +
-					"applies, which is `yes` by default. Removing it from the configuration leaves the metadata as it is.",
+					"applies, which is `yes` by default. Removing it from the configuration leaves the metadata as it is.\n\n" +
+					"Keep it `true` (or unset, with the default `default-api-rectify`) on signed zones: with `false`, changes of " +
+					"`pdns_record` and other API writes no longer rectify the zone, its NSEC/NSEC3 records go stale and validating " +
+					"resolvers can get bogus answers for the zone, until it is rectified (`pdnsutil zone rectify`). The provider " +
+					"warns at plan time when `api_rectify = false` is set for a signed zone.",
 				Optional: true,
 				Computed: true,
 				PlanModifiers: []planmodifier.Bool{
@@ -664,6 +668,7 @@ func (r *ZoneResource) modifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	nsec3 := known(config.Nsec3Param) && config.Nsec3Param.ValueString() != ""
 
 	if req.State.Raw.IsNull() {
+		warnUnrectifiedSigned(config, types.BoolNull(), &resp.Diagnostics)
 		// A new zone has no keys, so NSEC3 needs dnssec = true.
 		if nsec3 && !config.DNSSec.IsUnknown() && !config.DNSSec.ValueBool() {
 			resp.Diagnostics.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone", nsec3NeedsSignedZone)
@@ -680,6 +685,7 @@ func (r *ZoneResource) modifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if !planSignedElsewhere(ctx, state, config, applied, resp) {
 		return
 	}
+	warnUnrectifiedSigned(config, state.DNSSec, &resp.Diagnostics)
 
 	switching := known(config.DNSSec) && known(state.DNSSec) && config.DNSSec.ValueBool() != state.DNSSec.ValueBool()
 	if switching && config.Nsec3Param.IsNull() {
@@ -734,6 +740,33 @@ func unsignsElsewhere(diags *diag.Diagnostics, state, config ZoneResourceModel, 
 	diags.AddAttributeError(path.Root("dnssec"), "dnssec = false would delete keys it did not add",
 		fmt.Sprintf(dnssecSignedElsewhere, state.Name.ValueString()))
 	return true
+}
+
+// warnUnrectifiedSigned warns about api_rectify = false for a zone that is
+// or will be signed: PowerDNS then does not rectify the zone after API
+// writes such as pdns_record changes, so its NSEC/NSEC3 records and
+// ordernames go stale and validating resolvers get bogus denials of
+// existence. stateDNSSEC is the refreshed dnssec of an existing zone, true
+// while any key is active (also keys of pdns_dnssec_key), null for a new
+// zone. It needs no request.
+func warnUnrectifiedSigned(config ZoneResourceModel, stateDNSSEC types.Bool, diags *diag.Diagnostics) {
+	if !known(config.APIRectify) || config.APIRectify.ValueBool() {
+		return
+	}
+	// A configured dnssec decides; unset, the zone stays as it is.
+	signed := stateDNSSEC
+	if known(config.DNSSec) {
+		signed = config.DNSSec
+	}
+	if !known(signed) || !signed.ValueBool() {
+		return
+	}
+	diags.AddAttributeWarning(path.Root("api_rectify"), "Signed zone without API rectify",
+		fmt.Sprintf("With api_rectify = false, PowerDNS does not rectify the signed zone %s after changes through the API, "+
+			"e.g. of pdns_record resources. Its NSEC or NSEC3 records then no longer match the records of the zone, and "+
+			"validating resolvers can get bogus answers until the zone is rectified (pdnsutil zone rectify). Set "+
+			"api_rectify = true, or remove it if the server's default-api-rectify is yes (the default), unless the zone "+
+			"is rectified after every change.", config.Name.ValueString()))
 }
 
 // privateDNSSECKey is the key of the resource's private state that holds
