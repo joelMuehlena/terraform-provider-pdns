@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -274,6 +275,18 @@ resource "terraform_data" "d" {
 				Config: config(``),
 				Check:  checkZoneKeys(fake, zone, 1, true),
 			},
+			{
+				// Destroying is never refused, although the plan of the
+				// refresh before it sees dnssec = false for the zone.
+				Config:  config(`dnssec = false`),
+				Destroy: true,
+				Check: func(*terraform.State) error {
+					if _, ok := fake.zone(zone); ok {
+						return fmt.Errorf("zone %s still exists", zone)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }
@@ -290,8 +303,10 @@ func TestZoneResourceDNSSECSignedElsewherePlan(t *testing.T) {
 	unsigned := dnssecZoneModel(types.BoolValue(false), types.StringValue(""))
 	unsigned.Serial = signed.Serial
 
+	// Only a warning, so that the plan of the refresh before a destroy does
+	// not fail; Update refuses it (checkUnsignAtApply).
 	_, warnings, errs := zoneModifyPlanApplied(t, r, signed, dnssecZoneModel(types.BoolValue(false), types.StringNull()), false)
-	if len(errs) != 1 || !strings.Contains(errs[0], "The zone example.test. is signed, but dnssec = true was not applied") || len(warnings) != 0 {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "The zone example.test. is signed, but dnssec = true was not applied") || len(errs) != 0 {
 		t.Errorf("dnssec = false: errors = %q, warnings = %q", errs, warnings)
 	}
 	plan, _, errs := zoneModifyPlanApplied(t, r, signed, dnssecZoneModel(types.BoolValue(true), types.StringNull()), false)
@@ -314,6 +329,58 @@ func TestZoneResourceDNSSECSignedElsewherePlan(t *testing.T) {
 	// Applied by the provider: dnssec = true plans nothing.
 	if plan, _, errs := zoneModifyPlan(t, r, signed, dnssecZoneModel(types.BoolValue(true), types.StringNull())); len(errs) != 0 || plan.Serial.IsUnknown() {
 		t.Errorf("applied dnssec = true: errors = %q, serial = %s", errs, plan.Serial)
+	}
+}
+
+// mapPrivate is a privateData for tests.
+type mapPrivate map[string][]byte
+
+func (m mapPrivate) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return m[key], nil
+}
+
+func (m mapPrivate) SetKey(_ context.Context, key string, value []byte) diag.Diagnostics {
+	m[key] = value
+	return nil
+}
+
+// TestZoneResourceDNSSECSignedElsewhereApply checks that Update refuses
+// dnssec = false for a signed zone the provider did not apply dnssec = true
+// to, which the plan only warns about.
+func TestZoneResourceDNSSECSignedElsewhereApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	signed := dnssecZoneModel(types.BoolValue(true), types.StringValue(""))
+	unsigned := dnssecZoneModel(types.BoolValue(false), types.StringValue(""))
+	off, on := dnssecZoneModel(types.BoolValue(false), types.StringNull()), dnssecZoneModel(types.BoolValue(true), types.StringNull())
+	for name, tc := range map[string]struct {
+		private      mapPrivate
+		state        ZoneResourceModel
+		config       ZoneResourceModel
+		wantRefusal  bool
+		wantRecorded string
+	}{
+		"no record":                 {mapPrivate{}, signed, off, true, "false"},
+		"recorded false":            {mapPrivate{privateDNSSECKey: []byte("false")}, signed, off, true, "false"},
+		"recorded true":             {mapPrivate{privateDNSSECKey: []byte("true")}, signed, off, false, "false"},
+		"unsigned":                  {mapPrivate{}, unsigned, off, false, "false"},
+		"true":                      {mapPrivate{}, signed, on, false, "true"},
+		"unset keeps the record":    {mapPrivate{privateDNSSECKey: []byte("true")}, signed, dnssecZoneModel(types.BoolNull(), types.StringNull()), false, "true"},
+		"unset without a record":    {mapPrivate{}, signed, dnssecZoneModel(types.BoolNull(), types.StringNull()), false, ""},
+		"unknown is not recorded":   {mapPrivate{}, signed, dnssecZoneModel(types.BoolUnknown(), types.StringNull()), false, ""},
+		"recorded garbage is false": {mapPrivate{privateDNSSECKey: []byte(`"true"`)}, signed, off, true, "false"},
+	} {
+		diags := checkUnsignAtApply(ctx, tc.private, tc.state, tc.config)
+		refused := slices.ContainsFunc(diags.Errors(), func(d diag.Diagnostic) bool { return d.Summary() == dnssecSignedElsewhereSummary })
+		if refused != tc.wantRefusal || len(diags.Errors()) != len(diags) || refused != diags.HasError() {
+			t.Errorf("%s: diags = %v, want refusal %t", name, diags, tc.wantRefusal)
+		}
+		if !refused {
+			setAppliedDNSSEC(ctx, tc.private, tc.config.DNSSec)
+			if got := string(tc.private[privateDNSSECKey]); got != tc.wantRecorded {
+				t.Errorf("%s: recorded %q, want %q", name, got, tc.wantRecorded)
+			}
+		}
 	}
 }
 
