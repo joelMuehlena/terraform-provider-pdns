@@ -304,7 +304,7 @@ func TestZoneResourceDNSSECSignedElsewherePlan(t *testing.T) {
 	unsigned.Serial = signed.Serial
 
 	// Only a warning, so that the plan of the refresh before a destroy does
-	// not fail; Update refuses it (checkUnsignAtApply).
+	// not fail; Update refuses it (checkUpdateAtApply).
 	_, warnings, errs := zoneModifyPlanApplied(t, r, signed, dnssecZoneModel(types.BoolValue(false), types.StringNull()), false)
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "The zone example.test. is signed, but dnssec = true was not applied") || len(errs) != 0 {
 		t.Errorf("dnssec = false: errors = %q, warnings = %q", errs, warnings)
@@ -370,7 +370,7 @@ func TestZoneResourceDNSSECSignedElsewhereApply(t *testing.T) {
 		"unknown is not recorded":   {mapPrivate{}, signed, dnssecZoneModel(types.BoolUnknown(), types.StringNull()), false, ""},
 		"recorded garbage is false": {mapPrivate{privateDNSSECKey: []byte(`"true"`)}, signed, off, true, "false"},
 	} {
-		diags := checkUnsignAtApply(ctx, tc.private, tc.state, tc.config)
+		diags := checkUpdateAtApply(ctx, tc.private, tc.state, tc.config)
 		refused := slices.ContainsFunc(diags.Errors(), func(d diag.Diagnostic) bool { return d.Summary() == dnssecSignedElsewhereSummary })
 		if refused != tc.wantRefusal || len(diags.Errors()) != len(diags) || refused != diags.HasError() {
 			t.Errorf("%s: diags = %v, want refusal %t", name, diags, tc.wantRefusal)
@@ -529,7 +529,7 @@ func TestZoneResourceNSEC3NeedsSignedZone(t *testing.T) {
 			{Config: zoneConfig(fake, zoneDNSSECBody(``))},
 			{
 				Config:      nsec3,
-				ExpectError: regexp.MustCompile(`(?s)not signed.*later apply`),
+				ExpectError: regexp.MustCompile(`(?s)NSEC3 on an unsigned zone.*not signed.*later apply`),
 			},
 			{
 				// With a key of pdns_dnssec_key.
@@ -756,6 +756,32 @@ resource "terraform_data" "d" {
 					tfresource.TestCheckResourceAttr("pdns_zone.z", "nsec3param", ""),
 					checkZoneKeys(fake, zone, 0, false),
 				),
+			},
+		},
+	})
+}
+
+// TestZoneResourceNSEC3UnsignedDestroy checks that nsec3param on an
+// unsigned zone does not refuse a destroy: Terraform plans the
+// configuration in the refresh before it.
+func TestZoneResourceNSEC3UnsignedDestroy(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	const zone = "example.test."
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []tfresource.TestStep{
+			{Config: zoneConfig(fake, zoneDNSSECBody(``))},
+			{
+				Config:  zoneConfig(fake, zoneDNSSECBody(`nsec3param = "1 0 0 -"`)),
+				Destroy: true,
+				Check: func(*terraform.State) error {
+					if _, ok := fake.zone(zone); ok {
+						return fmt.Errorf("zone %s still exists", zone)
+					}
+					return nil
+				},
 			},
 		},
 	})

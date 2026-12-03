@@ -642,8 +642,9 @@ func validateMasters(data ZoneResourceModel) diag.Diagnostics {
 // ModifyPlan plans what PowerDNS does to the NSEC3 settings when DNSSEC is
 // switched (both directions reset the zone to NSEC unless nsec3param is
 // configured, and nsec3narrow follows a configured nsec3param), refuses
-// NSEC3 parameters for a zone that is not signed, and warns when dnssec
-// deletes or adds keys.
+// NSEC3 parameters for a new zone that is not signed (and warns about them
+// for an existing one, which Update refuses), and warns when dnssec deletes
+// or adds keys.
 func (r *ZoneResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -694,9 +695,11 @@ func (r *ZoneResource) modifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3narrow"), false)...)
 	}
 
+	// Only a warning, like dnssec = false in planSignedElsewhere, so that the
+	// plan of the refresh before a destroy does not fail; Update refuses it.
 	if nsec3OnUnsignedZone(state, config) {
-		resp.Diagnostics.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone",
-			fmt.Sprintf("The zone %s is not signed (dnssec = false). %s", state.Name.ValueString(), nsec3NeedsSignedZone))
+		resp.Diagnostics.AddAttributeWarning(path.Root("nsec3param"), "NSEC3 on an unsigned zone",
+			fmt.Sprintf("Applying this plan fails before it changes the zone. %s", nsec3OnUnsignedZoneDetail(state)))
 	}
 
 	if switching {
@@ -710,7 +713,7 @@ func (r *ZoneResource) modifyPlan(ctx context.Context, req resource.ModifyPlanRe
 
 // planSignedElsewhere plans dnssec for a signed zone the provider did not
 // apply dnssec = true to (see appliedDNSSEC): dnssec = false is refused by
-// Update (checkUnsignAtApply), and dnssec = true, which changes nothing on
+// Update (checkUpdateAtApply), and dnssec = true, which changes nothing on
 // the server, plans an update that records it (setAppliedDNSSEC), so that a
 // later dnssec = false unsigns the zone as asked. The serial is computed, so
 // that update shows as a change of it. It returns false if the apply will
@@ -731,15 +734,19 @@ func planSignedElsewhere(ctx context.Context, state, config ZoneResourceModel, a
 	return true
 }
 
-// checkUnsignAtApply refuses an update that sets dnssec = false for a signed
-// zone the provider did not apply dnssec = true to (unsignsElsewhere), with
-// the private state the plan left. It runs before the update writes
-// anything; the plan only warns (see planSignedElsewhere).
-func checkUnsignAtApply(ctx context.Context, private privateData, state, config ZoneResourceModel) diag.Diagnostics {
+// checkUpdateAtApply refuses an update that the plan only warns about (see
+// planSignedElsewhere): dnssec = false for a signed zone the provider did
+// not apply dnssec = true to (unsignsElsewhere), with the private state the
+// plan left, and NSEC3 for a zone that stays unsigned (nsec3OnUnsignedZone).
+// It runs before the update writes anything.
+func checkUpdateAtApply(ctx context.Context, private privateData, state, config ZoneResourceModel) diag.Diagnostics {
 	applied, diags := appliedDNSSEC(ctx, private)
 	if unsignsElsewhere(state, config, applied) {
 		diags.AddAttributeError(path.Root("dnssec"), dnssecSignedElsewhereSummary,
 			fmt.Sprintf(dnssecSignedElsewhere, state.Name.ValueString()))
+	}
+	if nsec3OnUnsignedZone(state, config) {
+		diags.AddAttributeError(path.Root("nsec3param"), "NSEC3 on an unsigned zone", nsec3OnUnsignedZoneDetail(state))
 	}
 	return diags
 }
@@ -844,6 +851,12 @@ func planUnknownDNSSEC(ctx context.Context, state, config ZoneResourceModel, res
 				"warning. Use a value known at plan time, or remove dnssec to leave the zone's DNSSEC state alone.",
 				state.Name.ValueString()))
 	}
+}
+
+// nsec3OnUnsignedZoneDetail explains why Update refuses nsec3param for the
+// unsigned zone of state (nsec3OnUnsignedZone).
+func nsec3OnUnsignedZoneDetail(state ZoneResourceModel) string {
+	return fmt.Sprintf("The zone %s is not signed (dnssec = false). %s", state.Name.ValueString(), nsec3NeedsSignedZone)
 }
 
 // nsec3OnUnsignedZone reports whether an update sends NSEC3 parameters to a
@@ -1277,7 +1290,9 @@ func (r *ZoneResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	// Refused here, before anything is written, not in the plan (see
 	// planSignedElsewhere); this also covers a dnssec only known at apply.
-	resp.Diagnostics.Append(checkUnsignAtApply(ctx, req.Private, state, config)...)
+	// PowerDNS would refuse NSEC3 for an unsigned zone too, but only after
+	// the records were written.
+	resp.Diagnostics.Append(checkUpdateAtApply(ctx, req.Private, state, config)...)
 
 	if resp.Diagnostics.HasError() {
 		return
