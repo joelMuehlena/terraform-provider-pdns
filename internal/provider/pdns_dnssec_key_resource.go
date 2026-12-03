@@ -407,7 +407,9 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 					"`PrivateExponent`, `Prime1`, `Prime2`, `Exponent1`, `Exponent2` and `Coefficient` for RSA (1024 to 4096 "+
 					"bits). At most %d KiB. Requires `privatekey_wo_version`, and `algorithm` and `bits` must not be set. "+
 					"Only imported when the key is created, see `privatekey_wo_version`. Requires Terraform >= 1.11 or "+
-					"OpenTofu >= 1.11.", iscAlgorithmNumbers(), maxISCPrivateKeyLength>>10),
+					"OpenTofu >= 1.11. Read the key with `file()` or from an ephemeral resource; if it is passed through an "+
+					"input variable, declare the variable `ephemeral = true`, as saved plan files contain the values of other "+
+					"variables (also `sensitive` ones).", iscAlgorithmNumbers(), maxISCPrivateKeyLength>>10),
 				Optional:  true,
 				Sensitive: true,
 				WriteOnly: true,
