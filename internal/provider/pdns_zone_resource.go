@@ -930,8 +930,16 @@ func (r *ZoneResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if handleClientError(&resp.Diagnostics, err) {
 		return
 	}
-	if handleClientError(&resp.Diagnostics, r.setUnknownZoneSettings(ctx, &data, created)) {
-		return
+	if err := r.setUnknownZoneSettings(ctx, &data, created); err != nil {
+		// The zone exists now and is kept in state: as an error, the zone
+		// would either be left outside the state (the next apply fails with
+		// "Zone already exists") or, saved, be tainted and replaced, with
+		// new keys for dnssec = true. Only api_rectify, read from the
+		// metadata, can be missing; the next refresh reads it.
+		data.APIRectify = types.BoolNull()
+		resp.Diagnostics.AddWarning("Zone settings not read",
+			fmt.Sprintf("The zone %s was created, but reading its settings afterwards failed: %s. api_rectify is "+
+				"read again on the next refresh.", data.Name.ValueString(), err))
 	}
 
 	var configDNSSEC types.Bool
