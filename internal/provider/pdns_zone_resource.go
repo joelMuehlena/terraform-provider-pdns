@@ -633,6 +633,29 @@ func (r *ZoneResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if switching {
 		r.warnDNSSECSwitch(ctx, state.Name.ValueString(), config.DNSSec.ValueBool(), &resp.Diagnostics)
 	}
+
+	if config.DNSSec.IsUnknown() && known(state.DNSSec) {
+		planUnknownDNSSEC(ctx, state, config, resp)
+	}
+}
+
+// planUnknownDNSSEC plans a dnssec that is only known at apply: it may
+// switch DNSSEC, which resets NSEC3 unless nsec3param is configured, and
+// delete the keys.
+func planUnknownDNSSEC(ctx context.Context, state, config ZoneResourceModel, resp *resource.ModifyPlanResponse) {
+	if config.Nsec3Param.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3param"), types.StringUnknown())...)
+		if config.Nsec3Narrow.IsNull() {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("nsec3narrow"), types.BoolUnknown())...)
+		}
+	}
+	if state.DNSSec.ValueBool() {
+		resp.Diagnostics.AddAttributeWarning(path.Root("dnssec"), "dnssec is only known at apply",
+			fmt.Sprintf("dnssec of the signed zone %s is only known at apply. If it is false then, PowerDNS deletes all DNSSEC "+
+				"keys of the zone irreversibly, including keys managed by pdns_dnssec_key resources, without a further "+
+				"warning. Use a value known at plan time, or remove dnssec to leave the zone's DNSSEC state alone.",
+				state.Name.ValueString()))
+	}
 }
 
 // nsec3OnUnsignedZone reports whether an update sends NSEC3 parameters to a
@@ -1160,7 +1183,12 @@ func (r *ZoneResource) updateSettings(ctx context.Context, plan, state, config Z
 	}
 
 	if settings := zoneSettingsChanges(plan, state, config); !settings.IsZero() {
-		if err := client.UpdateZoneSettings(ctx, name, settings); err != nil {
+		// Serialized with the keys and records of the zone: dnssec adds or
+		// deletes keys, and PowerDNS rectifies the zone after DNSSEC changes.
+		unlock := r.providerData.lockZone(name)
+		err := client.UpdateZoneSettings(ctx, name, settings)
+		unlock()
+		if err != nil {
 			return nsec3Error(err, settings)
 		}
 	}
