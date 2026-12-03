@@ -244,14 +244,13 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			"state or plan.\n\n" +
 			"A zone is signed as soon as one of its keys is `active`. PowerDNS does not rectify a zone after key changes, " +
 			"so the provider rectifies it after every create, update and delete (except for pre-signed zones).\n\n" +
-			"**With `pdns_zone`:** leave `dnssec` of the zone unset and add `lifecycle { ignore_changes = [dnssec] }` to it. " +
-			"PowerDNS reports a zone with an active key as `dnssec = true`; without `ignore_changes`, the next apply of the " +
-			"zone sets `dnssec = false`, and PowerDNS then **deletes all keys of the zone**, including those managed by this " +
-			"resource. Do not set `dnssec = true` either: PowerDNS then adds a default key of its own to a zone without an " +
-			"active key.\n\n" +
-			"Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform changes the zone " +
-			"before its keys: a change of the zone's `kind` also sends `dnssec` as refreshed before the " +
-			"apply, and `dnssec = false` sent after a key was activated in parallel deletes all keys.\n\n" +
+			"**With `pdns_zone`:** leave `dnssec` of the zone unset. The zone then reports `dnssec = true` once a key is " +
+			"active, without changing anything. Do not set `dnssec = false`: PowerDNS then **deletes all keys of the zone**, " +
+			"including those managed by this resource (the provider warns at plan time). Do not set `dnssec = true` either: " +
+			"PowerDNS then adds a default key of its own to a zone without an active key. `nsec3param` of the zone can only be " +
+			"set once a key is active, so add it in a later apply than the first active key.\n\n" +
+			"Set `zone` from the zone resource (`zone = pdns_zone.example.name`), so that Terraform creates and changes the " +
+			"zone before its keys and destroys the keys before the zone.\n\n" +
 			"**Replacement and deletion:** changing `zone`, `algorithm`, `bits` or between `zsk` and `ksk`/`csk` replaces " +
 			"the key, and Terraform by default deletes the old key before it creates the new one, without waiting for any " +
 			"TTL. If the old key is the zone's only active key, the zone is unsigned in between; if it is a KSK or CSK, " +

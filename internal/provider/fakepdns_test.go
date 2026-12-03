@@ -2,6 +2,8 @@ package provider
 
 import (
 	"encoding/json"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -56,7 +58,6 @@ type fakePDNS struct {
 type fakeZone struct {
 	name     string
 	kind     string
-	dnssec   bool
 	serial   int64
 	rrsets   []pdns_client.Rrset
 	master   []string
@@ -67,6 +68,8 @@ type fakeZone struct {
 	cryptoKeys []*fakeCryptoKey
 	// rectified counts the PUT /rectify calls.
 	rectified int
+	// puts records the bodies of the zone's PUT requests.
+	puts []map[string]json.RawMessage
 }
 
 func newFakePDNS(t *testing.T) *fakePDNS {
@@ -161,7 +164,7 @@ func (f *fakePDNS) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveZones handles /zones[/{id}[/metadata/{kind}|/cryptokeys[/{id}]|/rectify]]
+// serveZones handles /zones[/{id}[/metadata[/{kind}]|/cryptokeys[/{id}]|/rectify]]
 // and reports whether state was modified.
 func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments []string) bool {
 	if len(segments) == 0 || segments[0] == "" {
@@ -180,6 +183,10 @@ func (f *fakePDNS) serveZones(w http.ResponseWriter, r *http.Request, segments [
 
 	if len(segments) == 3 && segments[1] == "metadata" {
 		return f.serveMetadata(w, r, zone, segments[2])
+	}
+	if len(segments) == 2 && segments[1] == "metadata" && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, zone.metadataList())
+		return false
 	}
 	if len(segments) >= 2 && segments[1] == "cryptokeys" {
 		return f.serveCryptoKeys(w, r, zone, segments[2:])
@@ -215,7 +222,8 @@ func (f *fakePDNS) zoneList() []map[string]string {
 
 func (f *fakePDNS) createZone(w http.ResponseWriter, r *http.Request) bool {
 	var in pdns_client.PDNSZone
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	body, _ := io.ReadAll(r.Body)
+	if err := json.Unmarshal(body, &in); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return false
 	}
@@ -233,9 +241,20 @@ func (f *fakePDNS) createZone(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
+	var settings map[string]json.RawMessage
+	_ = json.Unmarshal(body, &settings)
+	settingsCheck := fakeCheckDNSSECSettings(in.Name, false, settings)
+
 	// Like PowerDNS, store the zone and owner names lowercased.
 	in.Name = strings.ToLower(in.Name)
-	zone := &fakeZone{name: in.Name, kind: in.Kind, dnssec: in.Dnssec, metadata: map[string][]string{}}
+	zone := &fakeZone{name: in.Name, kind: in.Kind, metadata: map[string][]string{}}
+	if settingsCheck != nil {
+		// PowerDNS creates the zone before it applies the settings, and
+		// keeps it empty when they fail.
+		f.zones[fakeKey(in.Name)] = zone
+		writeError(w, settingsCheck.status, settingsCheck.msg)
+		return true
+	}
 	for _, rr := range in.Rrsets {
 		zone.rrsets = append(zone.rrsets, fakeStoreRrset(rr))
 	}
@@ -255,6 +274,7 @@ func (f *fakePDNS) createZone(w http.ResponseWriter, r *http.Request) bool {
 	}
 	zone.updateSerial()
 	f.zones[fakeKey(in.Name)] = zone
+	f.applyDNSSECSettings(zone, settings)
 
 	writeJSON(w, http.StatusCreated, zone.view(nil))
 	return true
@@ -264,6 +284,11 @@ func (f *fakePDNS) updateZone(w http.ResponseWriter, r *http.Request, zone *fake
 	var in map[string]json.RawMessage
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	zone.puts = append(zone.puts, in)
+	if failed := fakeCheckDNSSECSettings(zone.name, zone.secured(), in); failed != nil {
+		writeError(w, failed.status, failed.msg)
 		return false
 	}
 
@@ -298,9 +323,7 @@ func (f *fakePDNS) updateZone(w http.ResponseWriter, r *http.Request, zone *fake
 	if raw, ok := in["kind"]; ok {
 		_ = json.Unmarshal(raw, &zone.kind)
 	}
-	if raw, ok := in["dnssec"]; ok {
-		_ = json.Unmarshal(raw, &zone.dnssec)
-	}
+	f.applyDNSSECSettings(zone, in)
 	zone.updateMasters(in)
 
 	w.WriteHeader(http.StatusNoContent)
@@ -367,6 +390,16 @@ func (f *fakePDNS) serveMetadata(w http.ResponseWriter, r *http.Request, zone *f
 	}
 	writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	return false
+}
+
+// metadataList renders all metadata of the zone as GET /metadata does,
+// including kinds such as API-RECTIFY that the single-kind endpoint refuses.
+func (z *fakeZone) metadataList() []pdns_client.Metadata {
+	out := make([]pdns_client.Metadata, 0, len(z.metadata))
+	for _, kind := range slices.Sorted(maps.Keys(z.metadata)) {
+		out = append(out, pdns_client.Metadata{Kind: kind, Metadata: slices.Clone(z.metadata[kind])})
+	}
+	return out
 }
 
 // serveTSIGKeys handles /tsigkeys[/{id}] and reports whether state was modified.
@@ -446,7 +479,10 @@ func (z *fakeZone) view(query url.Values) map[string]any {
 		"id":                  z.name,
 		"name":                z.name,
 		"kind":                z.kind,
-		"dnssec":              z.dnssec,
+		"dnssec":              z.secured(),
+		"nsec3param":          z.nsec3Param(),
+		"nsec3narrow":         z.secured() && slices.Equal(z.metadata["NSEC3NARROW"], []string{"1"}),
+		"api_rectify":         slices.Equal(z.metadata["API-RECTIFY"], []string{"1"}),
 		"serial":              z.serial,
 		"master_tsig_key_ids": nonNil(z.master),
 		"slave_tsig_key_ids":  nonNil(z.slave),
@@ -490,6 +526,7 @@ func (f *fakePDNS) zone(name string) (fakeZone, bool) {
 	for k, v := range z.metadata {
 		cp.metadata[k] = slices.Clone(v)
 	}
+	cp.puts = slices.Clone(z.puts)
 	cp.cryptoKeys = nil
 	for _, k := range z.cryptoKeys {
 		ck := *k
@@ -565,4 +602,125 @@ func rejectOutOfZone(w http.ResponseWriter, zoneName string, rrsets []pdns_clien
 		}
 	}
 	return false
+}
+
+// secured reports whether PowerDNS reports the zone as signed
+// (isSecuredZone): it has at least one active key. Published does not
+// matter; pre-signed zones are not supported by the fake.
+func (z *fakeZone) secured() bool {
+	return slices.ContainsFunc(z.cryptoKeys, func(k *fakeCryptoKey) bool { return k.active })
+}
+
+// nsec3Param returns the nsec3param PowerDNS reports: the NSEC3PARAM
+// metadata of a signed zone, "" for an unsigned one whatever it holds.
+func (z *fakeZone) nsec3Param() string {
+	if !z.secured() || len(z.metadata["NSEC3PARAM"]) == 0 {
+		return ""
+	}
+	return z.metadata["NSEC3PARAM"][0]
+}
+
+// fakeMaxNSEC3Iterations is PowerDNS's default max-nsec3-iterations.
+const fakeMaxNSEC3Iterations = 100
+
+type fakeFailure struct {
+	status int
+	msg    string
+}
+
+// fakeCheckDNSSECSettings returns the error PowerDNS 5.1
+// (updateDomainSettingsFromDocument) answers to the DNSSEC settings of a zone
+// POST or PUT body, or nil. secured is whether the zone is signed before the
+// request. The fake checks them before it changes anything; PowerDNS applies
+// the whole request in a transaction, but a failed POST leaves the zone
+// created and empty.
+func fakeCheckDNSSECSettings(name string, secured bool, in map[string]json.RawMessage) *fakeFailure {
+	var dnssec bool
+	if raw, ok := in["dnssec"]; ok && json.Unmarshal(raw, &dnssec) == nil {
+		secured = dnssec
+	}
+	var param string
+	if raw, ok := in["nsec3param"]; !ok || json.Unmarshal(raw, &param) != nil || param == "" {
+		return nil
+	}
+	if !secured {
+		return &fakeFailure{http.StatusUnprocessableEntity, "NSEC3PARAM value provided for zone '" + name + "', but zone is not DNSSEC secured."}
+	}
+	fields := strings.Fields(param)
+	if len(fields) < 4 {
+		return &fakeFailure{http.StatusInternalServerError, "missing field at the end of record content '" + param + "'"}
+	}
+	numbers := make([]int, 3)
+	for i := range numbers {
+		n, err := strconv.Atoi(fields[i])
+		if err != nil {
+			return &fakeFailure{http.StatusInternalServerError, "expected digits at position 0 in '" + fields[i] + "'"}
+		}
+		numbers[i] = n
+	}
+	if fields[3] != "-" && len(fields[3])%2 != 0 {
+		return &fakeFailure{http.StatusInternalServerError, "Hexadecimal blob '" + fields[3] + "' contains an odd number of hex digits"}
+	}
+	var problems []string
+	if numbers[2] > fakeMaxNSEC3Iterations {
+		problems = append(problems, "Number of NSEC3 iterations is above 'max-nsec3-iterations'.")
+	}
+	if numbers[0] != 1 {
+		problems = append(problems, "Invalid hash algorithm for NSEC3: '"+fields[0]+"', the only valid value is '1'.")
+	}
+	if len(problems) > 0 {
+		return &fakeFailure{http.StatusUnprocessableEntity, "NSEC3PARAMs provided for zone '" + name + "' are invalid. " + strings.Join(problems, " ")}
+	}
+	return nil
+}
+
+// applyDNSSECSettings applies the DNSSEC settings of a zone POST or PUT body
+// that passed fakeCheckDNSSECSettings, like PowerDNS 5.1:
+//   - api_rectify sets the API-RECTIFY metadata to "1" or "0";
+//   - dnssec true adds a default key (an active and published ECDSA P-256
+//     key with flags 257) to a zone without an active key, also when it has
+//     inactive keys; dnssec false deletes all keys of a signed zone and
+//     leaves the inactive keys of an unsigned one alone; both reset the
+//     zone to NSEC unless nsec3param is given, when they change it;
+//   - nsec3param "" removes NSEC3PARAM and NSEC3NARROW, another value sets
+//     NSEC3PARAM (single spaces, the salt in lower case, flags as given) and
+//     NSEC3NARROW from nsec3narrow (default false), which is ignored
+//     without nsec3param.
+func (f *fakePDNS) applyDNSSECSettings(zone *fakeZone, in map[string]json.RawMessage) {
+	var rectify bool
+	if raw, ok := in["api_rectify"]; ok && json.Unmarshal(raw, &rectify) == nil {
+		zone.metadata["API-RECTIFY"] = []string{map[bool]string{true: "1", false: "0"}[rectify]}
+	}
+
+	resetNSEC3 := false
+	var dnssec bool
+	if raw, ok := in["dnssec"]; ok && json.Unmarshal(raw, &dnssec) == nil {
+		switch {
+		case dnssec && !zone.secured():
+			f.addDefaultCryptoKey(zone)
+			resetNSEC3 = true
+		case !dnssec && zone.secured():
+			zone.cryptoKeys = nil
+			resetNSEC3 = true
+		}
+	}
+
+	var param string
+	raw, given := in["nsec3param"]
+	given = given && json.Unmarshal(raw, &param) == nil
+	if !given && !resetNSEC3 {
+		return
+	}
+	if param == "" {
+		delete(zone.metadata, "NSEC3PARAM")
+		delete(zone.metadata, "NSEC3NARROW")
+		return
+	}
+	fields := strings.Fields(param)
+	zone.metadata["NSEC3PARAM"] = []string{strings.Join(fields[:3], " ") + " " + strings.ToLower(fields[3])}
+	if fakeBool(in, "nsec3narrow", false) {
+		zone.metadata["NSEC3NARROW"] = []string{"1"}
+	} else {
+		delete(zone.metadata, "NSEC3NARROW")
+	}
 }

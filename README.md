@@ -98,11 +98,32 @@ the `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` environment variables.
 Every resource can be imported. See [`docs/resources/`](docs/resources) for the
 full reference.
 
-`pdns_dnssec_key` and the `dnssec` attribute of `pdns_zone` must not both
-manage a zone's keys: a zone with an active key reads `dnssec = true`, and an
-apply that sets `dnssec = false` makes PowerDNS delete all keys of the zone.
-Leave `dnssec` unset and add `lifecycle { ignore_changes = [dnssec] }` to the
-zone, see [`pdns_dnssec_key`](docs/resources/dnssec_key.md).
+## DNSSEC
+
+A zone is signed in one of two ways; do not combine them for one zone:
+
+- `dnssec = true` on `pdns_zone`: PowerDNS adds its default keys (with its
+  default settings one active ECDSA P-256 key) and signs the zone; NSEC3 is set with `nsec3param`, e.g.
+  `"1 0 0 -"`, in the same apply.
+- `pdns_dnssec_key` resources with `zone = pdns_zone.example.name`, and
+  `dnssec` of the zone **not set**: the zone then only reports whether it is
+  signed. Add `nsec3param` in a later apply than the first active key.
+
+`dnssec = false` makes PowerDNS delete **all** keys of the zone irreversibly,
+also those of `pdns_dnssec_key`; the provider warns at plan time.
+
+**Behaviour change:** `pdns_zone.dnssec` used to default to `false`. An unset
+`dnssec` is now left alone (it reports the zone's state, and is never sent),
+so a zone signed with `pdns_dnssec_key`, `pdnsutil` or the API keeps its
+keys. Configurations that set `dnssec = true` or `false` work as before. To
+unsign a zone whose configuration has no `dnssec`, set `dnssec = false`
+explicitly. The `lifecycle { ignore_changes = [dnssec] }` workaround is no
+longer needed.
+
+Earlier versions of the examples set `dnssec = false`. Remove that line from
+every zone that is signed, or is to be signed, with `pdns_dnssec_key`,
+`pdnsutil` or the API: an explicit `dnssec = false` still deletes all keys of
+the zone on the next apply once a key is active (the plan shows a warning).
 
 ## Securing dynamic updates
 

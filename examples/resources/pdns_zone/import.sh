@@ -18,4 +18,8 @@
 # the zone to the configured values. A configuration that still sets address
 # shows such an update (from addresses to address); it changes no glue record,
 # but switch to addresses = ["<address>"] instead.
+#
+# dnssec, nsec3param, nsec3narrow and api_rectify are read from the zone. Leave
+# them unset to keep the zone's DNSSEC state as it is; never set dnssec = false
+# for a signed zone you want to keep signed, it deletes all of its keys.
 terraform import pdns_zone.example_com example.com.

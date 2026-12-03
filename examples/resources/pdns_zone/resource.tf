@@ -1,8 +1,6 @@
 resource "pdns_zone" "example_com" {
   name = "example.com."
 
-  dnssec = false
-
   nameservers = [
     {
       # Dual-stack glue: an A and an AAAA record at ns1.example.com.
@@ -30,3 +28,20 @@ resource "pdns_zone" "example_com" {
 
 }
 
+# A zone signed with PowerDNS's default key (one active ECDSA P-256 key) and
+# NSEC3 as RFC 9276 recommends: no additional iterations, no salt.
+resource "pdns_zone" "signed_example_com" {
+  name = "signed.example.com."
+
+  dnssec     = true
+  nsec3param = "1 0 0 -"
+
+  nameservers = [
+    { hostname = "ns1.example.net." },
+    { hostname = "ns2.example.net." },
+  ]
+
+  soa = {
+    rname = "hostmaster"
+  }
+}
