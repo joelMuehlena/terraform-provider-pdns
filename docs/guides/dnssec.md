@@ -288,9 +288,10 @@ variable "keys" {
 }
 
 # CDS digest types for a parent that scans for CDS records, e.g. ["2"]
-# (CDNSKEY records are published along with them); [] publishes none. Unset
-# (null), the provider leaves the zone's PUBLISH-CDS and PUBLISH-CDNSKEY
-# metadata alone, but going from a value to null removes the metadata.
+# (CDNSKEY records are published along with them), or ["0"] to ask the
+# parent to delete the DS records; [] publishes none. Unset (null), the
+# provider leaves the zone's PUBLISH-CDS and PUBLISH-CDNSKEY metadata alone,
+# but going from a value to null removes the metadata.
 variable "publish_cds" {
   type    = set(string)
   default = null
@@ -317,8 +318,12 @@ resource "pdns_zone" "this" {
   # Leave dnssec unset: the keys below sign the zone, and dnssec = false
   # would delete them all.
 
-  publish_cds     = var.publish_cds
-  publish_cdnskey = var.publish_cds == null ? null : (length(var.publish_cds) == 0 ? "" : "1")
+  publish_cds = var.publish_cds
+  publish_cdnskey = (
+    var.publish_cds == null ? null :
+    length(var.publish_cds) == 0 ? "" :
+    contains(var.publish_cds, "0") ? "0" : "1"
+  )
 }
 
 resource "pdns_dnssec_key" "this" {
@@ -537,7 +542,9 @@ them for the next rollover.
 
 ```terraform
 # The zone no longer publishes CDS and CDNSKEY records. Keep publish_cds
-# instead if the parent should follow the next rollover too.
+# instead if the parent should follow the next rollover too. ([] rather than
+# removing publish_cds, which would remove the metadata and leave it to the
+# server's default-publish-cds; the following phases keep [].)
 publish_cds = []
 keys = {
   ksk3 = { type = "ksk", active = true }
@@ -564,6 +571,7 @@ published**.
 # RRSIGs": a KSK and a ZSK of the new algorithm sign the zone, but are not
 # published yet. Wait at least the largest TTL of the zone, including the
 # SOA TTL and the SOA MINIMUM.
+publish_cds = []
 keys = {
   ksk3     = { type = "ksk", active = true }
   zsk2     = { type = "zsk", active = true }
@@ -581,6 +589,7 @@ the **largest TTL of the zone**.
 # Phase "new DNSKEY": the new keys are published. Wait at least the DNSKEY
 # TTL, then replace the DS of ksk3 at the parent with the DS of ksk-ed01
 # (output ds), and wait at least the TTL of the old DS record at the parent.
+publish_cds = []
 keys = {
   ksk3     = { type = "ksk", active = true }
   zsk2     = { type = "zsk", active = true }
@@ -599,6 +608,7 @@ of the new KSK. Wait at least the **TTL of the old DS record**.
 ```terraform
 # Phase "DNSKEY removal": the old keys are no longer published, but still
 # sign. Wait at least the DNSKEY TTL.
+publish_cds = []
 keys = {
   ksk3     = { type = "ksk", active = true, published = false }
   zsk2     = { type = "zsk", active = true, published = false }
@@ -615,6 +625,7 @@ Wait at least the **DNSKEY TTL**.
 # Phase "RRSIGs removal": the old keys are deleted. The rollover is complete
 # once the old signatures have expired from caches (the largest TTL of the
 # zone).
+publish_cds = []
 keys = {
   ksk-ed01 = { type = "ksk", algorithm = "ed25519", active = true }
   zsk-ed01 = { type = "zsk", algorithm = "ed25519", active = true }
