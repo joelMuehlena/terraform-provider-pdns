@@ -422,6 +422,7 @@ func (r *DNSSECKeyResource) Create(ctx context.Context, req resource.CreateReque
 	}
 
 	zone := plan.Zone.ValueString()
+
 	// The algorithm is always sent: PowerDNS has no default for a ZSK.
 	created, err := r.providerData.pdnsClient.CreateCryptoKey(ctx, zone, pdns_client.CryptoKeyCreate{
 		KeyType:   plan.KeyType.ValueString(),
@@ -509,6 +510,12 @@ func (r *DNSSECKeyResource) Update(ctx context.Context, req resource.UpdateReque
 		handleClientError(&resp.Diagnostics, &pdns_client.PDNSCryptoKeyNotFoundError{ZoneID: zone, KeyID: keyID})
 		return
 	}
+	// Without a refresh (-refresh=false) the id can belong to another key
+	// by now; taking over its attributes would contradict the plan.
+	if otherKey(state, key) {
+		addReplacedKeyError(&resp.Diagnostics, zone, keyID)
+		return
+	}
 
 	plan.setFromServer(zone, key)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -535,9 +542,7 @@ func (r *DNSSECKeyResource) setFlags(ctx context.Context, diags *diag.Diagnostic
 		return false
 	}
 	if otherKey(state, key) {
-		diags.AddError("DNSSEC key replaced",
-			fmt.Sprintf("The id %d in zone %q belongs to another DNSSEC key than the one in state (its DNSKEY differs); "+
-				"it is not changed. Refresh the state to remove the deleted key.", keyID, zone))
+		addReplacedKeyError(diags, zone, keyID)
 		return false
 	}
 
@@ -663,6 +668,14 @@ func findCryptoKey(keys []pdns_client.CryptoKey, keyID int) (pdns_client.CryptoK
 // key; it is unknown right after an import.
 func otherKey(state DNSSECKeyResourceModel, key pdns_client.CryptoKey) bool {
 	return state.DNSKey.ValueString() != "" && state.DNSKey.ValueString() != key.DNSKey
+}
+
+// addReplacedKeyError reports that the id of the key in state belongs to
+// another key, which an update leaves alone.
+func addReplacedKeyError(diags *diag.Diagnostics, zone string, keyID int) {
+	diags.AddError("DNSSEC key replaced",
+		fmt.Sprintf("The id %d in zone %q belongs to another DNSSEC key than the one in state (its DNSKEY differs); "+
+			"it is not changed. Refresh the state to remove the deleted key.", keyID, zone))
 }
 
 // otherActiveKey reports whether the zone has an active key besides keyID.
