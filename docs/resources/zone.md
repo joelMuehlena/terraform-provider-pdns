@@ -5,8 +5,8 @@ subcategory: ""
 description: |-
   Manages a PowerDNS DNS zone, including its SOA and nameserver (NS) records.
   Dynamic updates: unless the server runs with dnsupdate-require-tsig=yes (PowerDNS 5.0+), a zone without dnsupdate keys accepts unsigned updates from allow-dnsupdate-from. Set that option, or lock_dnsupdate = true on older servers.
-  DNSSEC: sign the zone either with dnssec = true (PowerDNS's default keys) or with pdns_dnssec_key resources, not both. dnssec, nsec3param, nsec3narrow and api_rectify are only changed while they are set; unset, they report the zone's state. dnssec = false deletes all keys of the zone. Before DNSSEC key support, dnssec defaulted to false; configurations without it now leave the zone's DNSSEC state alone, set dnssec = false explicitly to unsign a zone. Earlier examples set dnssec = false: remove it from zones signed with pdns_dnssec_key or outside Terraform.
-  CDS/CDNSKEY: publish_cds and publish_cdnskey publish the records a parent that scans for them uses to update the zone's DS records (e.g. in a KSK rollover). They are only changed and reported while set; removing them from the configuration removes the metadata.
+  DNSSEC: sign the zone either with dnssec = true (PowerDNS's default keys) or with pdns_dnssec_key resources, not both. dnssec, nsec3param, nsec3narrow and api_rectify are only changed while they are set; unset, they report the zone's state. dnssec = false deletes all keys of the zone. Before DNSSEC key support, dnssec defaulted to false; configurations without it now leave the zone's DNSSEC state alone, set dnssec = false explicitly to unsign a zone. Earlier examples set dnssec = false: remove it from zones signed with pdns_dnssec_key or outside Terraform. See the DNSSEC guide ../guides/dnssec.md.
+  CDS/CDNSKEY: publish_cds and publish_cdnskey publish the records a parent that scans for them uses to update the zone's DS records (e.g. in a KSK rollover, see the DNSSEC guide). They are only changed and reported while set; removing them from the configuration removes the metadata.
 ---
 
 # pdns_zone (Resource)
@@ -15,9 +15,9 @@ Manages a PowerDNS DNS zone, including its SOA and nameserver (NS) records.
 
 **Dynamic updates:** unless the server runs with `dnsupdate-require-tsig=yes` (PowerDNS 5.0+), a zone without dnsupdate keys accepts unsigned updates from `allow-dnsupdate-from`. Set that option, or `lock_dnsupdate = true` on older servers.
 
-**DNSSEC:** sign the zone either with `dnssec = true` (PowerDNS's default keys) or with `pdns_dnssec_key` resources, not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with `pdns_dnssec_key` or outside Terraform.
+**DNSSEC:** sign the zone either with `dnssec = true` (PowerDNS's default keys) or with `pdns_dnssec_key` resources, not both. `dnssec`, `nsec3param`, `nsec3narrow` and `api_rectify` are only changed while they are set; unset, they report the zone's state. **`dnssec = false` deletes all keys of the zone.** Before DNSSEC key support, `dnssec` defaulted to `false`; configurations without it now leave the zone's DNSSEC state alone, set `dnssec = false` explicitly to unsign a zone. Earlier examples set `dnssec = false`: remove it from zones signed with `pdns_dnssec_key` or outside Terraform. See the [DNSSEC guide](../guides/dnssec.md).
 
-**CDS/CDNSKEY:** `publish_cds` and `publish_cdnskey` publish the records a parent that scans for them uses to update the zone's DS records (e.g. in a KSK rollover). They are only changed and reported while set; removing them from the configuration removes the metadata.
+**CDS/CDNSKEY:** `publish_cds` and `publish_cdnskey` publish the records a parent that scans for them uses to update the zone's DS records (e.g. in a KSK rollover, see the DNSSEC guide). They are only changed and reported while set; removing them from the configuration removes the metadata.
 
 ## Example Usage
 
@@ -110,7 +110,7 @@ resource "pdns_dnssec_key" "cds_example_com" {
 ### Optional
 
 - `api_rectify` (Boolean) Whether PowerDNS rectifies the zone (the ordername and auth fields DNSSEC needs) after every change through the API, the zone's `API-RECTIFY` metadata. When not set, the provider does not change it and only reports it: `null` when the metadata is not set, in which case the server setting `default-api-rectify` applies, which is `yes` by default. Removing it from the configuration leaves the metadata as it is.
-- `dnssec` (Boolean) Whether the zone is DNSSEC signed. PowerDNS reports a zone as signed while it has at least one active key (or is pre-signed). When not set, the provider does not change the zone's DNSSEC state and only reports it: set it to manage the zone's keys through PowerDNS's defaults, leave it unset when the keys are managed with `pdns_dnssec_key` or outside Terraform.
+- `dnssec` (Boolean) Whether the zone is DNSSEC signed. PowerDNS reports a zone as signed while it has at least one active key (or is pre-signed). When not set, the provider does not change the zone's DNSSEC state and only reports it: set it to manage the zone's keys through PowerDNS's defaults, leave it unset when the keys are managed with `pdns_dnssec_key` or outside Terraform. See the [DNSSEC guide](../guides/dnssec.md).
 
 `true`: on a zone without an active key, PowerDNS adds its default keys (`default-ksk-algorithm`, `default-zsk-algorithm`; by default one active ECDSA P-256 key, reported as CSK), also when the zone has inactive keys. On a zone that has an active key, nothing changes.
 
