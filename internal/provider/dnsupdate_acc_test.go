@@ -2,37 +2,50 @@ package provider
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"slices"
 	"testing"
+	"time"
 
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/miekg/dns"
 )
 
 // dnsUpdate sends an RFC2136 update adding an A record to the zone, signed
 // with the given TSIG key (hmac-sha256), or unsigned if keyName is empty, and
 // returns the response rcode.
 func dnsUpdate(addr, zone, keyName, secret, owner, ip string) (int, error) {
-	rr, err := dns.NewRR(fmt.Sprintf("%s 60 IN A %s", owner, ip))
+	rr, err := dns.New(fmt.Sprintf("%s 60 IN A %s", owner, ip))
 	if err != nil {
 		return 0, err
 	}
 	msg := new(dns.Msg)
-	msg.SetUpdate(zone)
-	msg.Insert([]dns.RR{rr})
-	client := &dns.Client{Net: "tcp"}
+	msg.Opcode = dns.OpcodeUpdate
+	msg.ID = uint16(rand.Uint32())
+	msg.Question = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: dnsutil.Fqdn(zone), Class: dns.ClassINET}}}
+	msg.Ns = []dns.RR{rr}
 	if keyName != "" {
-		msg.SetTsig(dns.Fqdn(keyName), dns.HmacSHA256, 300, 0)
-		client.TsigSecret = map[string]string{dns.Fqdn(keyName): secret}
+		key, err := base64.StdEncoding.DecodeString(secret)
+		if err != nil {
+			return 0, err
+		}
+		msg.Pseudo = append(msg.Pseudo, dns.NewTSIG(dnsutil.Fqdn(keyName), dns.HmacSHA256, 300))
+		if err := dns.TSIGSign(msg, dns.HmacTSIG{Secret: key}, &dns.TSIGOption{}); err != nil {
+			return 0, err
+		}
 	}
-	resp, _, err := client.Exchange(msg, addr)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, _, err := dns.NewClient().Exchange(ctx, msg, "tcp", addr)
 	if err != nil {
 		return 0, err
 	}
-	return resp.Rcode, nil
+	return int(resp.Rcode), nil
 }
 
 // checkDNSUpdate sends a signed update and asserts the outcome: accepted
@@ -44,13 +57,13 @@ func (e *accEnv) checkDNSUpdate(zone, keyName, secret, owner string, accepted bo
 			return fmt.Errorf("update signed by %s: %w", keyName, err)
 		}
 		if !accepted {
-			if rcode == dns.RcodeSuccess {
+			if rcode == int(dns.RcodeSuccess) {
 				return fmt.Errorf("update of %s signed by %s was accepted, want refused", zone, keyName)
 			}
 			return e.checkRRset(zone, owner, "A", 0, nil, nil)(nil)
 		}
-		if rcode != dns.RcodeSuccess {
-			return fmt.Errorf("update of %s signed by %s: rcode %s, want NOERROR", zone, keyName, dns.RcodeToString[rcode])
+		if rcode != int(dns.RcodeSuccess) {
+			return fmt.Errorf("update of %s signed by %s: rcode %s, want NOERROR", zone, keyName, dns.RcodeToString[uint16(rcode)])
 		}
 		return e.checkRRset(zone, owner, "A", 60, []string{"192.0.2.1"}, nil)(nil)
 	}
