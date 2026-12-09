@@ -1,6 +1,9 @@
 package pdns_client
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 type PDNSZoneNotFoundError struct {
 	ZoneID string
@@ -22,6 +25,27 @@ type PDNSTSIGKeyNotFoundError struct {
 
 func (e *PDNSTSIGKeyNotFoundError) Error() string {
 	return "This TSIG key was not found: " + e.KeyID
+}
+
+// PDNSCryptoKeyNotFoundError is returned when a zone exists but has no
+// DNSSEC key with the id. A missing zone yields a PDNSZoneNotFoundError.
+type PDNSCryptoKeyNotFoundError struct {
+	ZoneID string
+	KeyID  int
+}
+
+func (e *PDNSCryptoKeyNotFoundError) Error() string {
+	return "This DNSSEC key was not found: " + strconv.Itoa(e.KeyID) + " in zone " + e.ZoneID
+}
+
+// PDNSZonePresignedError is returned by RectifyZone for a pre-signed zone,
+// which PowerDNS does not rectify (HTTP 422).
+type PDNSZonePresignedError struct {
+	ZoneID string
+}
+
+func (e *PDNSZonePresignedError) Error() string {
+	return "Zone " + e.ZoneID + " is pre-signed and is not rectified"
 }
 
 // PDNSServerNotFoundError is returned when the configured server does not
