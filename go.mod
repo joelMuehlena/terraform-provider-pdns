@@ -3,7 +3,7 @@ module gitlab.com/joelMuehlena/homelab/code/terraform/provider/terraform-provide
 go 1.27.4
 
 require (
-	codeberg.org/miekg/dns v0.6.154
+	codeberg.org/miekg/dns v0.6.157
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	github.com/hashicorp/terraform-plugin-framework-validators v0.19.0
 	github.com/hashicorp/terraform-plugin-go v0.31.0
