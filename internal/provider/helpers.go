@@ -12,6 +12,21 @@ import (
 	"gitlab.com/joelMuehlena/homelab/code/terraform/provider/terraform-provider-pdns/internal/pdns_client"
 )
 
+// recordFQDN returns the owner name of a pdns_record: "" and "@" (the zone file
+// convention) address the zone apex, anything else is resolved by fqdn.
+func recordFQDN(name, zone string) string {
+	if isApexName(name) {
+		return zone
+	}
+	return fqdn(name, zone)
+}
+
+// isApexName reports whether name, as configured in a pdns_record, addresses
+// the zone apex by "" or "@".
+func isApexName(name string) bool {
+	return name == "" || name == "@"
+}
+
 // fqdn returns name unchanged when it is already fully qualified (ends with a
 // dot); otherwise it suffixes it with the zone name.
 func fqdn(name, zone string) string {

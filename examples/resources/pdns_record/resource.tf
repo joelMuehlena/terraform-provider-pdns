@@ -47,3 +47,14 @@ resource "pdns_record" "test2_a" {
   ]
 }
 
+# "@" (or "") addresses the zone apex, here example.com. itself.
+resource "pdns_record" "apex_alias" {
+  zone = pdns_zone.example_com.name
+
+  name = "@"
+
+  type = "ALIAS"
+  records = [
+    "test.example.com.",
+  ]
+}
