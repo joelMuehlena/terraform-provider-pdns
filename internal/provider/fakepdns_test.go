@@ -292,6 +292,13 @@ func (f *fakePDNS) patchZone(w http.ResponseWriter, r *http.Request, zone *fakeZ
 	if rejectOutOfZone(w, zone.name, in.Rrsets) {
 		return false
 	}
+	for _, rr := range in.Rrsets {
+		// The apex always holds SOA and NS, so PowerDNS refuses a CNAME there.
+		if rr.Changetype == "REPLACE" && strings.EqualFold(rr.Type, "CNAME") && fakeKey(rr.Name) == fakeKey(zone.name) {
+			writeError(w, http.StatusUnprocessableEntity, "RRset "+rr.Name+" IN CNAME: Conflicts with pre-existing RRset")
+			return false
+		}
+	}
 
 	for _, change := range in.Rrsets {
 		change = fakeStoreRrset(change)

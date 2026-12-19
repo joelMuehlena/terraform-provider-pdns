@@ -214,6 +214,62 @@ resource "pdns_record" "r" {
 	})
 }
 
+// "" and "@" address the zone apex on a real PowerDNS: create, empty plan,
+// update, import and destroy.
+func TestAccRecordResourceZoneApex(t *testing.T) {
+	env := testAccPreCheck(t)
+
+	for _, name := range []string{"", "@"} {
+		for typ, records := range map[string][2][]string{
+			"ALIAS": {{"start.example.org."}, {"other.example.org."}},
+			"A":     {{"10.0.0.1"}, {"10.0.0.1", "10.0.0.2"}},
+			"TXT":   {{`"v=spf1 -all"`}, {`"hello"`}},
+		} {
+			t.Run(fmt.Sprintf("%q %s", name, typ), func(t *testing.T) {
+				zone := env.createZone(t, "apex")
+				config := func(records []string) string {
+					return env.providerConfig() + fmt.Sprintf(`
+resource "pdns_record" "r" {
+  zone    = %q
+  name    = %q
+  type    = %q
+  records = [%s]
+}
+`, zone, name, typ, strings.Join(lo.Map(records, func(r string, _ int) string { return fmt.Sprintf("%q", r) }), ", "))
+				}
+
+				resource.ParallelTest(t, resource.TestCase{
+					ProtoV6ProviderFactories: testProviderFactories,
+					CheckDestroy:             env.checkRRset(zone, zone, typ, 0, nil, nil),
+					Steps: []resource.TestStep{
+						{
+							Config: config(records[0]),
+							Check: resource.ComposeAggregateTestCheckFunc(
+								resource.TestCheckResourceAttr("pdns_record.r", "name", name),
+								env.checkRRset(zone, zone, typ, 1800, records[0], []string{}),
+							),
+						},
+						{
+							Config: config(records[1]),
+							ConfigPlanChecks: resource.ConfigPlanChecks{
+								PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_record.r", plancheck.ResourceActionUpdate)},
+							},
+							Check: env.checkRRset(zone, zone, typ, 1800, records[1], []string{}),
+						},
+						{
+							ResourceName:                         "pdns_record.r",
+							ImportState:                          true,
+							ImportStateId:                        zone + ":" + name + ":" + typ,
+							ImportStateVerify:                    true,
+							ImportStateVerifyIdentifierAttribute: "type",
+						},
+					},
+				})
+			})
+		}
+	}
+}
+
 func TestAccRecordResourceImport(t *testing.T) {
 	env := testAccPreCheck(t)
 	zone := env.createZone(t, "import")

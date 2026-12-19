@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -23,9 +22,10 @@ import (
 )
 
 var (
-	_ resource.Resource                = &RecordResource{}
-	_ resource.ResourceWithImportState = &RecordResource{}
-	_ resource.ResourceWithConfigure   = &RecordResource{}
+	_ resource.Resource                   = &RecordResource{}
+	_ resource.ResourceWithImportState    = &RecordResource{}
+	_ resource.ResourceWithConfigure      = &RecordResource{}
+	_ resource.ResourceWithValidateConfig = &RecordResource{}
 )
 
 func NewRecordResource() resource.Resource {
@@ -65,8 +65,10 @@ func (r *RecordResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				},
 			},
 			"name": schema.StringAttribute{
-				Required:            true,
-				MarkdownDescription: "LValue of the record (name). This value will be added as prefix to the name. Supports chaining by dot e.g. `sub.test` is a valid value.",
+				Required: true,
+				MarkdownDescription: "LValue of the record (name). This value will be added as prefix to the zone name. Supports chaining by dot e.g. `sub.test` is a valid value. " +
+					"A name ending with a dot is taken as fully qualified. `\"\"` or `@` address the zone apex; " +
+					"`SOA` and `NS` records at the apex belong to `pdns_zone` and are refused.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -161,7 +163,7 @@ func (r *RecordResource) Create(ctx context.Context, req resource.CreateRequest,
 		Type:       data.Type.ValueString(),
 		TTL:        data.TTL.ValueInt64(),
 		Changetype: "REPLACE",
-		Name:       fqdn(data.Name.ValueString(), data.Zone.ValueString()),
+		Name:       recordFQDN(data.Name.ValueString(), data.Zone.ValueString()),
 		Records: lo.Map(records, func(item string, index int) pdns_client.Record {
 			return pdns_client.Record{
 				Content:  item,
@@ -187,7 +189,7 @@ func (r *RecordResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	expandedName := fqdn(data.Name.ValueString(), data.Zone.ValueString())
+	expandedName := recordFQDN(data.Name.ValueString(), data.Zone.ValueString())
 	zone, err := r.providerData.pdnsClient.GetZone(ctx, data.Zone.ValueString(), true, expandedName)
 	if isNotFound(err) {
 		resp.Diagnostics.AddWarning(
@@ -290,7 +292,7 @@ func (r *RecordResource) Update(ctx context.Context, req resource.UpdateRequest,
 		Type:       plan.Type.ValueString(),
 		TTL:        plan.TTL.ValueInt64(),
 		Changetype: "REPLACE",
-		Name:       fqdn(plan.Name.ValueString(), plan.Zone.ValueString()),
+		Name:       recordFQDN(plan.Name.ValueString(), plan.Zone.ValueString()),
 		Records: lo.Map(records, func(item string, index int) pdns_client.Record {
 			return pdns_client.Record{
 				Content:  item,
@@ -318,13 +320,40 @@ func (r *RecordResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	err := r.providerData.patchRecords(ctx, data.Zone.ValueString(), []pdns_client.Rrset{{
 		Type:       data.Type.ValueString(),
 		Changetype: "DELETE",
-		Name:       fqdn(data.Name.ValueString(), data.Zone.ValueString()),
+		Name:       recordFQDN(data.Name.ValueString(), data.Zone.ValueString()),
 	}})
 	if isNotFound(err) {
 		// The zone is gone, and with it the record.
 		return
 	}
 	handleClientError(&resp.Diagnostics, err)
+}
+
+// ValidateConfig refuses SOA and NS rrsets at the zone apex: pdns_zone manages
+// them, and both resources would overwrite each other.
+func (r *RecordResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data RecordResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if data.Name.IsUnknown() || data.Zone.IsUnknown() || data.Type.IsUnknown() ||
+		data.Name.IsNull() || data.Zone.IsNull() || data.Type.IsNull() {
+		return
+	}
+
+	typ := data.Type.ValueString()
+	if typ != "SOA" && typ != "NS" {
+		return
+	}
+	name, zone := data.Name.ValueString(), data.Zone.ValueString()
+	if isApexName(name) || sameDNSName(recordFQDN(name, zone), zone) {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("type"),
+			"Record type not allowed at the zone apex",
+			fmt.Sprintf("The %s rrset at the apex of zone %q is managed by the pdns_zone resource (soa and nameservers) and cannot be managed by pdns_record.", typ, zone),
+		)
+	}
 }
 
 // recordComments returns the comments to send with a REPLACE of the rrset. It
@@ -340,16 +369,18 @@ func recordComments(comments []string) []pdns_client.Comment {
 }
 
 // ImportState imports a record by an id of the form <zone>:<name>:<type>.
-// name is taken as given, relative to the zone or fully qualified, so it must
-// be written as in the configuration; zone gets a trailing dot if it lacks one.
+// name is taken as given, relative to the zone, fully qualified, "@" or empty
+// for the zone apex, so it must be written as in the configuration; zone gets a
+// trailing dot if it lacks one.
 func (r *RecordResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	// ":" separates the parts: "/" is valid in RFC 2317 classless reverse
 	// zones (e.g. 0/26.2.0.192.in-addr.arpa.) and their record names.
 	parts := strings.Split(req.ID, ":")
-	if len(parts) != 3 || slices.Contains(parts, "") {
+	// The name may be empty: <zone>::<type> addresses the zone apex.
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
 		resp.Diagnostics.AddError(
 			"Invalid import ID",
-			fmt.Sprintf("Expected an import ID of the form <zone>:<name>:<type>, e.g. example.com.:www:A, got %q.", req.ID),
+			fmt.Sprintf("Expected an import ID of the form <zone>:<name>:<type>, e.g. example.com.:www:A or example.com.:@:A for the zone apex, got %q.", req.ID),
 		)
 		return
 	}

@@ -35,6 +35,23 @@ func TestFqdn(t *testing.T) {
 	}
 }
 
+func TestRecordFQDN(t *testing.T) {
+	t.Parallel()
+	tests := []struct{ name, zone, want string }{
+		{"", "example.org.", "example.org."},
+		{"@", "example.org.", "example.org."},
+		{"www", "example.org.", "www.example.org."},
+		{"a.b", "example.org.", "a.b.example.org."},
+		{"example.org.", "example.org.", "example.org."},
+		{"@.sub", "example.org.", "@.sub.example.org."},
+	}
+	for _, tt := range tests {
+		if got := recordFQDN(tt.name, tt.zone); got != tt.want {
+			t.Errorf("recordFQDN(%q, %q) = %q, want %q", tt.name, tt.zone, got, tt.want)
+		}
+	}
+}
+
 func TestSameDNSName(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

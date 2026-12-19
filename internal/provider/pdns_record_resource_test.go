@@ -232,6 +232,144 @@ resource "pdns_record" "r" {
 	})
 }
 
+// "" and "@" address the zone apex: the rrset is named like the zone, the
+// configured spelling stays in state, and a plan after apply is empty.
+func TestRecordResourceZoneApex(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"", "@"} {
+		for typ, records := range map[string][2][]string{
+			"ALIAS": {{"start.example.test."}, {"other.example.test."}},
+			"A":     {{"10.0.0.1"}, {"10.0.0.1", "10.0.0.2"}},
+			"TXT":   {{`"v=spf1 -all"`}, {`"hello"`}},
+		} {
+			t.Run(fmt.Sprintf("%q %s", name, typ), func(t *testing.T) {
+				t.Parallel()
+				fake := newFakePDNS(t)
+				fake.addZone("example.test.")
+
+				config := func(records []string) string {
+					return fake.providerConfig() + fmt.Sprintf(`
+resource "pdns_record" "r" {
+  zone    = "example.test."
+  name    = %q
+  type    = %q
+  records = [%s]
+}
+`, name, typ, strings.Join(lo.Map(records, func(r string, _ int) string { return fmt.Sprintf("%q", r) }), ", "))
+				}
+
+				resource.UnitTest(t, resource.TestCase{
+					ProtoV6ProviderFactories: testProviderFactories,
+					CheckDestroy: func(*terraform.State) error {
+						zone, _ := fake.zone("example.test.")
+						if rr, ok := zone.rrset("example.test.", typ); ok {
+							return fmt.Errorf("apex rrset still exists: %+v", rr)
+						}
+						return nil
+					},
+					Steps: []resource.TestStep{
+						{
+							Config: config(records[0]),
+							Check: resource.ComposeAggregateTestCheckFunc(
+								resource.TestCheckResourceAttr("pdns_record.r", "name", name),
+								checkFakeRRset(fake, "example.test.", typ, 1800, records[0], nil),
+							),
+						},
+						{
+							Config: config(records[1]),
+							ConfigPlanChecks: resource.ConfigPlanChecks{
+								PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("pdns_record.r", plancheck.ResourceActionUpdate)},
+							},
+							Check: checkFakeRRset(fake, "example.test.", typ, 1800, records[1], nil),
+						},
+					},
+				})
+			})
+		}
+	}
+}
+
+func TestRecordResourceZoneApexImport(t *testing.T) {
+	t.Parallel()
+	fake := newFakePDNS(t)
+	fake.addZone("example.test.")
+
+	config := fake.providerConfig() + `
+resource "pdns_record" "empty" {
+  zone    = "example.test."
+  name    = ""
+  type    = "A"
+  records = ["10.0.0.1"]
+}
+
+resource "pdns_record" "at" {
+  zone    = "example.test."
+  name    = "@"
+  type    = "TXT"
+  records = ["\"hello\""]
+}
+`
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config},
+			{
+				ResourceName:                         "pdns_record.empty",
+				ImportState:                          true,
+				ImportStateId:                        "example.test.::A",
+				ImportStateVerify:                    true,
+				ImportStateVerifyIdentifierAttribute: "type",
+			},
+			{
+				ResourceName:                         "pdns_record.at",
+				ImportState:                          true,
+				ImportStateId:                        "example.test.:@:TXT",
+				ImportStateVerify:                    true,
+				ImportStateVerifyIdentifierAttribute: "type",
+			},
+		},
+	})
+}
+
+func TestRecordResourceZoneApexErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		name, typ, wantErr string
+		plan               bool
+	}{
+		"SOA at @":           {"@", "SOA", `Record type not allowed at the zone apex`, true},
+		"NS at empty name":   {"", "NS", `Record type not allowed at the zone apex`, true},
+		"NS fully qualified": {"EXAMPLE.test.", "NS", `Record type not allowed at the zone apex`, true},
+		"CNAME at apex":      {"@", "CNAME", `RRset example\.test\. IN CNAME: Conflicts with pre-existing RRset`, false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := newFakePDNS(t)
+			fake.addZone("example.test.")
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: fake.providerConfig() + fmt.Sprintf(`
+resource "pdns_record" "r" {
+  zone    = "example.test."
+  name    = %q
+  type    = %q
+  records = ["ns1.example.test."]
+}
+`, tt.name, tt.typ),
+					PlanOnly:    tt.plan,
+					ExpectError: regexp.MustCompile(tt.wantErr),
+				}},
+			})
+		})
+	}
+}
+
 func TestRecordResourceErrors(t *testing.T) {
 	t.Parallel()
 
