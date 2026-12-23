@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"codeberg.org/miekg/dns"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/miekg/dns"
 )
 
 // The rotation tests run the key rollovers of the DNSSEC guide
@@ -186,7 +186,7 @@ func rotationStateKeys(s *terraform.State, zone string, keys []rotationKey) ([]s
 			rotationKey: k,
 			id:          rs.Primary.Attributes["key_id"],
 			dnskey: &dns.DNSKEY{
-				Hdr:       dns.RR_Header{Name: zone, Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET},
+				Hdr:       dns.Header{Name: zone, Class: dns.ClassINET},
 				Flags:     uint16(flags),
 				Protocol:  uint8(protocol),
 				Algorithm: uint8(algorithm),
@@ -216,7 +216,7 @@ func (e *accEnv) checkRotationKeys(zone string, keys []rotationKey) resource.Tes
 		}
 		for _, k := range want {
 			expected = append(expected, fmt.Sprintf("%s %d/%s active=%t published=%t %s", k.id, k.flags(), k.pdnsAlgorithm(),
-				k.active, k.published, strings.TrimPrefix(k.dnskey.String(), k.dnskey.Hdr.String())))
+				k.active, k.published, k.dnskey.Data().String()))
 		}
 		slices.Sort(got)
 		slices.Sort(expected)
@@ -230,26 +230,20 @@ func (e *accEnv) checkRotationKeys(zone string, keys []rotationKey) resource.Tes
 // querySigned returns the RRset of type qtype at the apex of zone and its
 // RRSIGs, queried with the DO bit over TCP.
 func querySigned(addr, zone string, qtype uint16) ([]dns.RR, []*dns.RRSIG, error) {
-	msg := new(dns.Msg)
-	msg.SetQuestion(dns.Fqdn(zone), qtype)
-	msg.SetEdns0(4096, true)
-	resp, _, err := (&dns.Client{Net: "tcp"}).Exchange(msg, addr)
+	answer, err := queryDNS(addr, zone, qtype)
 	if err != nil {
 		return nil, nil, err
 	}
-	if resp.Rcode != dns.RcodeSuccess {
-		return nil, nil, fmt.Errorf("%s %s: rcode %s", zone, dns.TypeToString[qtype], dns.RcodeToString[resp.Rcode])
-	}
 	var rrset []dns.RR
 	var sigs []*dns.RRSIG
-	for _, rr := range resp.Answer {
+	for _, rr := range answer {
 		switch rr := rr.(type) {
 		case *dns.RRSIG:
 			if rr.TypeCovered == qtype {
 				sigs = append(sigs, rr)
 			}
 		default:
-			if rr.Header().Rrtype == qtype {
+			if dns.RRToType(rr) == qtype {
 				rrset = append(rrset, rr)
 			}
 		}
@@ -278,10 +272,10 @@ func checkSignatures(zone string, qtype uint16, rrset []dns.RR, sigs []*dns.RRSI
 		if i < 0 {
 			return fmt.Errorf("%s %s: RRSIG by unknown key tag %d", zone, dns.TypeToString[qtype], sig.KeyTag)
 		}
-		if err := sig.Verify(keys[i].dnskey, rrset); err != nil {
+		if err := sig.Verify(keys[i].dnskey, rrset, &dns.SignOption{}); err != nil {
 			return fmt.Errorf("%s %s: RRSIG of %s does not verify: %w", zone, dns.TypeToString[qtype], keys[i].name, err)
 		}
-		if !sig.ValidityPeriod(time.Now()) {
+		if !sig.ValidPeriod(time.Now()) {
 			return fmt.Errorf("%s %s: RRSIG of %s is not valid now", zone, dns.TypeToString[qtype], keys[i].name)
 		}
 		got = append(got, fmt.Sprintf("%s (tag %d)", keys[i].name, sig.KeyTag))
@@ -312,7 +306,7 @@ func (e *accEnv) checkRotationDNS(zone string, keys []rotationKey) resource.Test
 		var published []string
 		for _, k := range stateKeys {
 			if k.published {
-				published = append(published, strings.TrimPrefix(k.dnskey.String(), k.dnskey.Hdr.String()))
+				published = append(published, k.dnskey.Data().String())
 			}
 		}
 		slices.Sort(published)
@@ -324,7 +318,7 @@ func (e *accEnv) checkRotationDNS(zone string, keys []rotationKey) resource.Test
 			}
 			var got []string
 			for _, rr := range dnskeys {
-				got = append(got, strings.TrimPrefix(rr.String(), rr.Header().String()))
+				got = append(got, rr.Data().String())
 			}
 			slices.Sort(got)
 			if !slices.Equal(got, published) {
