@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"codeberg.org/miekg/dns"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/miekg/dns"
 	"gitlab.com/joelMuehlena/homelab/code/terraform/provider/terraform-provider-pdns/internal/pdns_client"
 )
 
@@ -66,26 +66,31 @@ func (e *accEnv) checkServedDNSKeys(zone string, signer testISCKey, signerFlags 
 	}
 }
 
-func (e *accEnv) servedDNSKeys(zone string, signer testISCKey, signerFlags int, want []string) error {
-	client := &dns.Client{Net: "tcp"}
-	query := func(qtype uint16) (*dns.Msg, error) {
-		msg := new(dns.Msg)
-		msg.SetQuestion(zone, qtype)
-		msg.SetEdns0(4096, true)
-		resp, _, err := client.Exchange(msg, e.dnsAddr)
-		if err == nil && resp.Rcode != dns.RcodeSuccess {
-			err = fmt.Errorf("rcode %s", dns.RcodeToString[resp.Rcode])
-		}
-		return resp, err
-	}
-
-	resp, err := query(dns.TypeDNSKEY)
+// queryDNS queries the records of type qtype at the apex of zone, with the DO
+// bit and over TCP, and returns the answer section.
+func queryDNS(addr, zone string, qtype uint16) ([]dns.RR, error) {
+	msg := dns.NewMsg(zone, qtype)
+	msg.UDPSize, msg.Security = 4096, true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, _, err := dns.NewClient().Exchange(ctx, msg, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("DNSKEY query: %w", err)
+		return nil, fmt.Errorf("%s %s: %w", zone, dns.TypeToString[qtype], err)
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("%s %s: rcode %s", zone, dns.TypeToString[qtype], dns.RcodeToString[resp.Rcode])
+	}
+	return resp.Answer, nil
+}
+
+func (e *accEnv) servedDNSKeys(zone string, signer testISCKey, signerFlags int, want []string) error {
+	answer, err := queryDNS(e.dnsAddr, zone, dns.TypeDNSKEY)
+	if err != nil {
+		return err
 	}
 	var got []string
 	var signerKey *dns.DNSKEY
-	for _, rr := range resp.Answer {
+	for _, rr := range answer {
 		if k, ok := rr.(*dns.DNSKEY); ok {
 			content := fmt.Sprintf("%d %d %d %s", k.Flags, k.Protocol, k.Algorithm, k.PublicKey)
 			got = append(got, content)
@@ -103,13 +108,13 @@ func (e *accEnv) servedDNSKeys(zone string, signer testISCKey, signerFlags int, 
 		return fmt.Errorf("the signer's DNSKEY is not served")
 	}
 
-	resp, err = query(dns.TypeSOA)
+	answer, err = queryDNS(e.dnsAddr, zone, dns.TypeSOA)
 	if err != nil {
-		return fmt.Errorf("SOA query: %w", err)
+		return err
 	}
 	var soa []dns.RR
 	var sigs []*dns.RRSIG
-	for _, rr := range resp.Answer {
+	for _, rr := range answer {
 		switch rr := rr.(type) {
 		case *dns.SOA:
 			soa = append(soa, rr)
@@ -119,7 +124,7 @@ func (e *accEnv) servedDNSKeys(zone string, signer testISCKey, signerFlags int, 
 	}
 	for _, sig := range sigs {
 		if sig.KeyTag == signerKey.KeyTag() {
-			return sig.Verify(signerKey, soa)
+			return sig.Verify(signerKey, soa, &dns.SignOption{})
 		}
 	}
 	return fmt.Errorf("no RRSIG of key tag %d over the SOA record, only %d others", signerKey.KeyTag(), len(sigs))
