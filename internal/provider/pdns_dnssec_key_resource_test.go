@@ -323,7 +323,7 @@ func TestDNSSECKeyResourceImportInvalidID(t *testing.T) {
 	fake := newFakePDNS(t)
 	fake.addZone("example.com.")
 
-	for _, id := range []string{"example.com.", "example.com./", "/1", "example.com./-1", "example.com./+1", "example.com./x", "example.com./1 "} {
+	for _, id := range []string{"example.com.", "example.com./", "/1", "example.com./-1", "example.com./+1", "example.com./x"} {
 		t.Run(id, func(t *testing.T) {
 			t.Parallel()
 			tfresource.UnitTest(t, tfresource.TestCase{
@@ -359,6 +359,9 @@ func TestParseDNSSECKeyID(t *testing.T) {
 		{id: "example.com./-3", wantErr: true},
 		{id: "example.com./+3", wantErr: true},
 		{id: "example.com./3a", wantErr: true},
+		// Not in the import test: OpenTofu >= 1.13 trims the id on the command line.
+		{id: "example.com./3 ", wantErr: true},
+		{id: "example.com./ 3", wantErr: true},
 		{id: "example.com./99999999999999999999", wantErr: true},
 	}
 	for _, tt := range tests {
