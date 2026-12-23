@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"codeberg.org/miekg/dns"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	"github.com/miekg/dns"
 )
 
 // checkCDSMetadata asserts the zone's PUBLISH-CDS and PUBLISH-CDNSKEY
@@ -41,17 +41,12 @@ func (e *accEnv) checkCDSMetadata(zone string, cds, cdnskey []string) resource.T
 // queryApex returns the records of type qtype at the apex of zone, as
 // "<rdata>" in the form PowerDNS's API uses (hex digests in lower case).
 func queryApex(addr, zone string, qtype uint16) ([]string, error) {
-	msg := new(dns.Msg)
-	msg.SetQuestion(dns.Fqdn(zone), qtype)
-	resp, _, err := (&dns.Client{Net: "tcp"}).Exchange(msg, addr)
+	answer, err := queryDNS(addr, zone, qtype)
 	if err != nil {
 		return nil, err
 	}
-	if resp.Rcode != dns.RcodeSuccess {
-		return nil, fmt.Errorf("%s %s: rcode %s", zone, dns.TypeToString[qtype], dns.RcodeToString[resp.Rcode])
-	}
 	var out []string
-	for _, rr := range resp.Answer {
+	for _, rr := range answer {
 		switch rr := rr.(type) {
 		case *dns.CDS:
 			out = append(out, fmt.Sprintf("%d %d %d %s", rr.KeyTag, rr.Algorithm, rr.DigestType, strings.ToLower(rr.Digest)))
