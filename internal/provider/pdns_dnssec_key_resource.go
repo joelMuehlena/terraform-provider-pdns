@@ -640,15 +640,18 @@ func parseDNSSECKeyID(id string) (string, int, error) {
 	if zone == "" {
 		return "", 0, errors.New("the zone is empty")
 	}
-	// ParseUint, unlike Atoi, rejects signs; the id must fit an int.
-	keyID, err := strconv.ParseUint(rawKeyID, 10, strconv.IntSize-1)
+	// Digits only: Atoi alone would accept a sign.
+	if strings.ContainsFunc(rawKeyID, func(r rune) bool { return r < '0' || r > '9' }) {
+		return "", 0, fmt.Errorf("the key id %q is not a non-negative integer", rawKeyID)
+	}
+	keyID, err := strconv.Atoi(rawKeyID)
 	if err != nil {
 		return "", 0, fmt.Errorf("the key id %q is not a non-negative integer", rawKeyID)
 	}
 	if !strings.HasSuffix(zone, ".") {
 		zone += "."
 	}
-	return zone, int(keyID), nil
+	return zone, keyID, nil
 }
 
 // rectify rectifies the zone after a key change, which PowerDNS does not do
