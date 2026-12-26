@@ -123,7 +123,7 @@ services:
     # There, set BIND_IMAGE to a local name such as
     # localhost/pdns-full-stack-bind: it cannot be pulled, so compose builds
     # it from bind/Dockerfile (BIND from Alpine).
-    image: ${BIND_IMAGE:-docker.io/internetsystemsconsortium/bind9:9.20@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1}
+    image: ${BIND_IMAGE:-docker.io/internetsystemsconsortium/bind9:9.21@sha256:ceb44a88418f1bf3ed477f8374a497da3faeb438338759aac91b7fd1c1ac2238}
     build: ./bind
     # Appended to the entrypoint `named -u bind`: foreground, log to stderr.
     command: ["-g", "-c", "/etc/bind/named.conf"]
