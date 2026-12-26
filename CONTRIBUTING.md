@@ -25,7 +25,9 @@ The acceptance tests (`internal/provider/*_acc_test.go`, `TestAcc*`) run the
 resources against a real PowerDNS Authoritative Server. They are skipped
 unless `TF_ACC=1`, `PDNS_ACC_ENDPOINT` and `PDNS_ACC_API_KEY` are set;
 `PDNS_ACC_DNS_ADDR` (host:port of the DNS listener) additionally enables the
-RFC2136 update tests.
+checks over DNS: RFC2136 updates, CDS/CDNSKEY records, and the DNSKEY records
+and signatures in each phase of the key rollovers
+(`TestAccDNSSECRotation*`).
 
 [`test/acc/run.sh`](test/acc/run.sh) starts a server with docker compose, runs
 the tests and tears the server down. Arguments go to `go test`:
