@@ -44,6 +44,13 @@ type fakePDNS struct {
 	reuseCryptoKeyIDs bool
 	lastCryptoKeyID   int
 	cryptoKeySerial   int
+	// mangleImports makes the fake store every imported key with an empty
+	// public key, as PowerDNS does for some malformed keys it accepts (e.g.
+	// a PrivateKey that is not base64), see fakeImportCryptoKey.
+	mangleImports bool
+	// privateKeys records every privatekey a POST carried, for tests that
+	// check where a private key ends up.
+	privateKeys []string
 }
 
 type fakeZone struct {
