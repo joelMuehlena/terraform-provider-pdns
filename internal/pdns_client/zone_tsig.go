@@ -34,6 +34,24 @@ func (client *PDNSClient) GetZoneMetadata(ctx context.Context, zoneID, kind stri
 	return md.Metadata, nil
 }
 
+// ListZoneMetadata returns all metadata kinds that are set for a zone. Unlike
+// GetZoneMetadata it also returns kinds that PowerDNS only exposes as zone
+// fields, such as API-RECTIFY, and it tells a kind that is not set (absent)
+// from one that is set to a value the zone fields report like an unset one.
+func (client *PDNSClient) ListZoneMetadata(ctx context.Context, zoneID string) ([]Metadata, error) {
+	resp, err := client.do(ctx, http.MethodGet, "zones/"+url.QueryEscape(zoneID)+"/metadata", &PDNSZoneNotFoundError{ZoneID: zoneID}, nil, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var md []Metadata
+	if err := json.NewDecoder(resp.Body).Decode(&md); err != nil {
+		return nil, err
+	}
+	return md, nil
+}
+
 // SetZoneMetadata replaces all values of one metadata kind of a zone. Passing
 // an empty list removes the kind.
 func (client *PDNSClient) SetZoneMetadata(ctx context.Context, zoneID, kind string, values []string) error {

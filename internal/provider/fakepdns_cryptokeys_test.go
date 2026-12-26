@@ -88,9 +88,10 @@ func (f *fakePDNS) nextCryptoKeyID() int {
 //     invalid input 422;
 //   - keytype is computed, see cryptoKeyView.
 //
-// Unlike PowerDNS 5.x, key changes do not bump the zone serial, the zone
-// dnssec flag does not follow the keys, and the list is in creation order
-// (PowerDNS 5.1 with gsqlite3 lists keys in no particular order).
+// The zone's dnssec follows the keys (see fakeZone.secured). Unlike
+// PowerDNS 5.x, key changes do not bump the zone serial, and the list is in
+// creation order (PowerDNS 5.1 with gsqlite3 lists keys in no particular
+// order).
 func (f *fakePDNS) serveCryptoKeys(w http.ResponseWriter, r *http.Request, zone *fakeZone, segments []string) bool {
 	if len(segments) == 0 || segments[0] == "" {
 		switch r.Method {
@@ -217,6 +218,18 @@ func (f *fakePDNS) createCryptoKey(w http.ResponseWriter, r *http.Request, zone 
 	zone.cryptoKeys = append(zone.cryptoKeys, key)
 	writeJSON(w, http.StatusCreated, zone.cryptoKeyView(key, true))
 	return true
+}
+
+// addDefaultCryptoKey adds the keys PowerDNS 5.1 adds for dnssec = true
+// with its default settings (addDefaultDNSSECKeys with default-ksk-algorithm
+// ecdsa256 and an empty default-zsk-algorithm): one active and published
+// ECDSA P-256 key with flags 257, reported as CSK.
+func (f *fakePDNS) addDefaultCryptoKey(zone *fakeZone) {
+	f.cryptoKeySerial++
+	zone.cryptoKeys = append(zone.cryptoKeys, &fakeCryptoKey{
+		id: f.nextCryptoKeyID(), flags: 257, active: true, published: true, algorithm: 13, bits: 256,
+		material: fmt.Sprintf("generated-%d", f.cryptoKeySerial),
+	})
 }
 
 // fakeImportCryptoKey sets up key from an ISC private key, or returns the

@@ -119,6 +119,24 @@ func TestZoneMetadata(t *testing.T) {
 		}
 	})
 
+	t.Run("list", func(t *testing.T) {
+		t.Parallel()
+		client, requests := newTestClient(t, http.StatusOK,
+			`[{"kind":"API-RECTIFY","metadata":["0"],"type":"Metadata"},{"kind":"SOA-EDIT-API","metadata":["DEFAULT"],"type":"Metadata"}]`)
+
+		md, err := client.ListZoneMetadata(context.Background(), "example.com.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := onlyRequest(t, requests)
+		if req.Method != http.MethodGet || req.Path != "/api/v1/servers/localhost/zones/example.com./metadata" {
+			t.Errorf("request = %s %s", req.Method, req.Path)
+		}
+		if len(md) != 2 || md[0].Kind != "API-RECTIFY" || len(md[0].Metadata) != 1 || md[0].Metadata[0] != "0" {
+			t.Errorf("metadata = %+v", md)
+		}
+	})
+
 	t.Run("set", func(t *testing.T) {
 		t.Parallel()
 		client, requests := newTestClient(t, http.StatusOK, "")

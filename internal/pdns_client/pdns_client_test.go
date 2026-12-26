@@ -214,14 +214,38 @@ func TestZoneWrites(t *testing.T) {
 			wantBody:   `{"kind":"Master","dnssec":true}`,
 		},
 		{
-			name:   "update settings",
+			name:   "create with DNSSEC settings",
+			status: http.StatusCreated,
+			call: func(c *PDNSClient) error {
+				_, err := c.CreateZone(context.Background(), PDNSZone{Name: "example.com.", Dnssec: true, Nsec3Param: "1 0 0 -", APIRectify: new(false)})
+				return err
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/api/v1/servers/localhost/zones",
+			wantBody:   `{"name":"example.com.","nsec3param":"1 0 0 -","dnssec":true,"api_rectify":false}`,
+		},
+		{
+			name:   "update kind only",
 			status: http.StatusNoContent,
 			call: func(c *PDNSClient) error {
-				return c.UpdateZoneSettings(context.Background(), "example.com.", "Native", false)
+				return c.UpdateZoneSettings(context.Background(), "example.com.", ZoneSettings{Kind: "Native"})
 			},
 			wantMethod: http.MethodPut,
 			wantPath:   "/api/v1/servers/localhost/zones/example.com.",
-			wantBody:   `{"kind":"Native","dnssec":false}`,
+			// Without dnssec, which would delete or add keys.
+			wantBody: `{"kind":"Native"}`,
+		},
+		{
+			name:   "update DNSSEC settings",
+			status: http.StatusNoContent,
+			call: func(c *PDNSClient) error {
+				return c.UpdateZoneSettings(context.Background(), "example.com.", ZoneSettings{
+					Dnssec: new(false), Nsec3Param: new(""), Nsec3Narrow: new(false), APIRectify: new(false),
+				})
+			},
+			wantMethod: http.MethodPut,
+			wantPath:   "/api/v1/servers/localhost/zones/example.com.",
+			wantBody:   `{"dnssec":false,"nsec3param":"","nsec3narrow":false,"api_rectify":false}`,
 		},
 		{
 			name:   "clear masters",

@@ -213,7 +213,10 @@ type PDNSZone struct {
 	Dnssec           bool     `json:"dnssec,omitempty"`
 	Nsec3Narrow      bool     `json:"nsec3narrow,omitempty"`
 	Presigned        bool     `json:"presigned,omitempty"`
-	APIRectify       bool     `json:"api_rectify,omitempty"`
+	// APIRectify is a pointer so that a create request can set it to false
+	// (API-RECTIFY "0"); nil leaves the server's default-api-rectify in
+	// effect.
+	APIRectify *bool `json:"api_rectify,omitempty"`
 }
 
 type Rrset struct {
@@ -372,17 +375,31 @@ func (client *PDNSClient) UpdateZone(ctx context.Context, zoneID string, zone PD
 	return nil
 }
 
-// zoneSettingsUpdate is a zone PUT body for the kind and DNSSEC settings.
-// Unlike PDNSZone it always carries dnssec, so it can be switched off.
-type zoneSettingsUpdate struct {
-	Kind   string `json:"kind,omitempty"`
-	Dnssec bool   `json:"dnssec"`
+// ZoneSettings is a zone PUT body for the kind and the DNSSEC settings. An
+// empty Kind and nil fields are not sent, which leaves them unchanged on the
+// server; a non-nil field is sent also when it is false or empty.
+//
+// Dnssec false deletes all keys of a secured zone, and Dnssec true adds
+// default keys to a zone without an active key, see the zone resource.
+// PowerDNS only reads Nsec3Narrow along with a non-empty Nsec3Param, and
+// defaults it to false then.
+type ZoneSettings struct {
+	Kind        string  `json:"kind,omitempty"`
+	Dnssec      *bool   `json:"dnssec,omitempty"`
+	Nsec3Param  *string `json:"nsec3param,omitempty"`
+	Nsec3Narrow *bool   `json:"nsec3narrow,omitempty"`
+	APIRectify  *bool   `json:"api_rectify,omitempty"`
 }
 
-// UpdateZoneSettings sets the kind (left unchanged if empty) and the DNSSEC
-// state of a zone.
-func (client *PDNSClient) UpdateZoneSettings(ctx context.Context, zoneID, kind string, dnssec bool) error {
-	data, err := json.Marshal(zoneSettingsUpdate{Kind: kind, Dnssec: dnssec})
+// IsZero reports whether the settings change nothing.
+func (s ZoneSettings) IsZero() bool {
+	return s == ZoneSettings{}
+}
+
+// UpdateZoneSettings applies the given settings of a zone in one request.
+// Settings that are not given are left unchanged.
+func (client *PDNSClient) UpdateZoneSettings(ctx context.Context, zoneID string, settings ZoneSettings) error {
+	data, err := json.Marshal(settings)
 	if err != nil {
 		return err
 	}
