@@ -394,7 +394,8 @@ func (r *DNSSECKeyResource) Schema(ctx context.Context, req resource.SchemaReque
 			},
 			"cds": schema.ListAttribute{
 				MarkdownDescription: "The entries of `ds` whose digest type the zone publishes as CDS records " +
-					"(`PUBLISH-CDS` zone metadata), otherwise empty.",
+					"(`publish_cds` of `pdns_zone`, the `PUBLISH-CDS` zone metadata), otherwise empty. It follows a change " +
+					"of `publish_cds` with the next refresh.",
 				ElementType: types.StringType,
 				Computed:    true,
 			},

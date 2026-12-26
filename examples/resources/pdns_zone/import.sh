@@ -22,4 +22,9 @@
 # dnssec, nsec3param, nsec3narrow and api_rectify are read from the zone. Leave
 # them unset to keep the zone's DNSSEC state as it is; never set dnssec = false
 # for a signed zone you want to keep signed, it deletes all of its keys.
+#
+# publish_cds and publish_cdnskey are not imported: they stay unset (the
+# metadata is left alone) until they are configured; the first apply that sets
+# them writes the metadata again, which changes nothing if it already holds
+# the same values.
 terraform import pdns_zone.example_com example.com.
