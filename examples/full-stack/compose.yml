@@ -34,7 +34,7 @@ services:
   # Copies the database schema out of the pdns image for the postgres init
   # scripts.
   schema:
-    image: docker.io/powerdns/pdns-auth-51:5.1.7
+    image: docker.io/powerdns/pdns-auth-51:5.1.8
     user: root
     entrypoint: ["cp", "/usr/local/share/doc/pdns/schema.pgsql.sql", "/schema/"]
     network_mode: none
@@ -64,7 +64,7 @@ services:
   # Primary of example.test (kind Master), secondary of legacy.test (kind
   # Slave, transferred from BIND), RFC2136 dynamic updates signed with TSIG.
   pdns-auth:
-    image: docker.io/powerdns/pdns-auth-51:5.1.7
+    image: docker.io/powerdns/pdns-auth-51:5.1.8
     environment:
       # Written to pdns.d/_api.conf by the image's entrypoint.
       PDNS_AUTH_API_KEY: ${PDNS_API_KEY:-example-api-key}
