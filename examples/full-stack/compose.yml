@@ -42,7 +42,7 @@ services:
       - schema:/schema
 
   postgres:
-    image: docker.io/library/postgres:17.12-alpine
+    image: docker.io/library/postgres:19.0-alpine
     environment:
       POSTGRES_USER: pdns
       POSTGRES_PASSWORD: pdns

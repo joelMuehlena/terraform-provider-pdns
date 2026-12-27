@@ -3,7 +3,7 @@
 # builds it when BIND_IMAGE names an image that cannot be pulled. Takes the
 # same arguments as the ISC image; the zone files of secondary zones go to
 # /var/cache/bind as there.
-FROM docker.io/library/alpine:3.24.3
+FROM docker.io/library/alpine:3.25.1
 RUN apk add --no-cache bind bind-tools \
   && install -d -o named -g named /var/cache/bind
 ENTRYPOINT ["/usr/sbin/named", "-u", "named"]
